@@ -11,7 +11,13 @@ describe("postBufferedInlineComments", () => {
   let verdicts: boolean[];
   let dir: string;
   let bufferPath: string;
-  const names = ["ALL_INPUTS", "ANTHROPIC_API_KEY"];
+  const names = [
+    "ALL_INPUTS",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  ];
   const savedEnv = names.map((name) => [name, process.env[name]] as const);
 
   beforeEach(() => {
@@ -20,6 +26,9 @@ describe("postBufferedInlineComments", () => {
     requests = [];
     verdicts = [true, false];
     process.env.ANTHROPIC_API_KEY = "key-from-environment";
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_MODEL;
+    delete process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
     const answer = async (input: any, init: any) => {
       const url = String(input?.url ?? input);
       const headers = new Headers(init?.headers);
@@ -67,6 +76,8 @@ describe("postBufferedInlineComments", () => {
     requests
       .filter(({ url }) => url.endsWith("/pulls/7/comments"))
       .map(({ body }) => body.path);
+  const classification = () =>
+    requests.find(({ url }) => url.includes("/v1/messages"));
 
   test("classifies with the key from the input and posts the real ones", async () => {
     process.env.ALL_INPUTS = JSON.stringify({ anthropic_api_key: "key" });
@@ -74,7 +85,42 @@ describe("postBufferedInlineComments", () => {
     expect(
       requests.filter(({ key }) => key).map(({ url, key }) => [url, key]),
     ).toEqual([["https://api.anthropic.com/v1/messages", "key"]]);
+    expect(classification()?.body.model).toBe("claude-haiku-4-5");
     expect(posted()).toEqual(["a.ts"]);
+  });
+
+  test("classifies through ANTHROPIC_BASE_URL, keeping its path prefix", async () => {
+    process.env.ALL_INPUTS = JSON.stringify({ anthropic_api_key: "key" });
+    process.env.ANTHROPIC_BASE_URL = "https://open.bigmodel.cn/api/anthropic";
+    await run();
+    expect(classification()?.url).toBe(
+      "https://open.bigmodel.cn/api/anthropic/v1/messages",
+    );
+    expect(posted()).toEqual(["a.ts"]);
+  });
+
+  test("normalizes a trailing slash on ANTHROPIC_BASE_URL", async () => {
+    process.env.ALL_INPUTS = JSON.stringify({ anthropic_api_key: "key" });
+    process.env.ANTHROPIC_BASE_URL = "https://api.kimi.com/coding/";
+    await run();
+    expect(classification()?.url).toBe(
+      "https://api.kimi.com/coding/v1/messages",
+    );
+  });
+
+  test("classifies with ANTHROPIC_DEFAULT_HAIKU_MODEL over ANTHROPIC_MODEL, without [1m]", async () => {
+    process.env.ALL_INPUTS = JSON.stringify({ anthropic_api_key: "key" });
+    process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = "glm-5.3-flash[1m]";
+    process.env.ANTHROPIC_MODEL = "glm-5.4[1m]";
+    await run();
+    expect(classification()?.body.model).toBe("glm-5.3-flash");
+  });
+
+  test("falls back to ANTHROPIC_MODEL when no Haiku model is set", async () => {
+    process.env.ALL_INPUTS = JSON.stringify({ anthropic_api_key: "key" });
+    process.env.ANTHROPIC_MODEL = "kimi-for-coding[1m]";
+    await run();
+    expect(classification()?.body.model).toBe("kimi-for-coding");
   });
 
   test("posts nothing on an issue", async () => {

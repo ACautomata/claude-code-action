@@ -45,6 +45,39 @@ For each numbered comment body below, respond with ONLY a JSON array of booleans
 Comments:
 `;
 
+const DEFAULT_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
+const DEFAULT_CLASSIFICATION_MODEL = "claude-haiku-4-5";
+
+/**
+ * Where the classification request goes. When ANTHROPIC_BASE_URL points the
+ * session at an Anthropic-compatible gateway, classification goes to the same
+ * gateway — otherwise the gateway's key would be sent to api.anthropic.com,
+ * where it is not valid, and classification would always fall back.
+ *
+ * Plain string joining, not `new URL`: resolving an absolute path against a
+ * base with a path prefix (/api/anthropic, /coding) would drop the prefix.
+ */
+export function classificationMessagesUrl(
+  baseUrl = process.env.ANTHROPIC_BASE_URL,
+): string {
+  const base = baseUrl?.trim().replace(/\/+$/, "");
+  return base ? `${base}/v1/messages` : DEFAULT_MESSAGES_URL;
+}
+
+/**
+ * Which model classifies, mirroring Claude Code's Haiku selection:
+ * ANTHROPIC_DEFAULT_HAIKU_MODEL, then ANTHROPIC_MODEL, then the built-in
+ * default. The [1m] context selector is client-side syntax with no meaning in
+ * a direct HTTP request, so it is stripped (glm-5.3-flash[1m] -> glm-5.3-flash).
+ */
+export function classificationModel(env = process.env): string {
+  const selected =
+    env.ANTHROPIC_DEFAULT_HAIKU_MODEL?.trim() ||
+    env.ANTHROPIC_MODEL?.trim() ||
+    DEFAULT_CLASSIFICATION_MODEL;
+  return selected.replace(/\[1m\]$/, "");
+}
+
 async function classifyComments(bodies: string[]): Promise<boolean[] | null> {
   // Not from the environment, where it can be a key for another ANTHROPIC_BASE_URL.
   const apiKey = getActionInput("anthropic_api_key");
@@ -59,8 +92,14 @@ async function classifyComments(bodies: string[]): Promise<boolean[] | null> {
     CLASSIFICATION_PROMPT +
     bodies.map((b, i) => `${i + 1}. ${JSON.stringify(b)}`).join("\n");
 
+  const url = classificationMessagesUrl();
+  const model = classificationModel();
+  console.log(
+    `Classifying ${bodies.length} comment(s) with ${model} at ${url}`,
+  );
+
   try {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
+    const res = await fetch(url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -68,7 +107,7 @@ async function classifyComments(bodies: string[]): Promise<boolean[] | null> {
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: "claude-haiku-4-5",
+        model,
         max_tokens: 1024,
         messages: [{ role: "user", content: prompt }],
       }),
