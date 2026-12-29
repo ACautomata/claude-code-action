@@ -56,3 +56,9 @@ The action starts sessions in auto mode by default (`src/modes/permission-mode.t
 `.github/workflows/workflow-hardening.yml` fails when a job that runs the Claude Code action or mentions `ANTHROPIC_FEDERATION_RULE_ID` breaks protection 1 or 3, or when the allow list is missing, empty, not `mode: enforce`, or names a host with `*`. It cannot see a job that calls Claude another way, so check new workflows by hand too. If a job cannot meet protection 1 or 3, add it with the reason to the matching exemption table in `.github/scripts/check_workflow_hardening.py`. A job in `EXEMPT_FROM_AUTO_MODE` must set no permission mode at all. Do not skip or weaken the check.
 
 Keep each workflow's `permissions:` block minimal, and never print tokens or environment variables in workflow logs.
+
+## Agent skills
+
+- Issue tracker: see `docs/agents/issue-tracker.md` (GitHub Issues on `ACautomata/claude-code-action` via `gh`).
+- Triage labels: see `docs/agents/triage-labels.md`.
+- Domain vocabulary and ADRs: see `docs/agents/domain.md`, `GLOSSARY.md` and `docs/adr/`.
