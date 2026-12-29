@@ -139,6 +139,7 @@ describe("review action wiring", () => {
       "REVIEW_MAX_BUDGET_USD",
       "USER_CLAUDE_ARGS",
       "REVIEW_STATE_DIR",
+      "BOT_NAME",
     ]) {
       expect(prepare.env[name]).toBeDefined();
     }
@@ -149,6 +150,7 @@ describe("review action wiring", () => {
       "ALLOWED_BOTS",
       "ALLOW_FORK_PRS",
       "TRIGGER_PHRASE",
+      "BOT_NAME",
     ]) {
       expect(String(prepare.env[key])).toContain("inputs.");
     }

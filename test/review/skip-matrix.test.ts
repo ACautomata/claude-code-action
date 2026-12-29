@@ -879,3 +879,128 @@ describe("detectOpenImportantStateChange", () => {
 });
 
 void SAMPLE_DIFF;
+
+describe("opened and ready_for_review skip on unchanged state", () => {
+  test("opened and ready_for_review skip as same-head when the ledger already reviewed the head", () => {
+    for (const action of ["opened", "ready_for_review"] as const) {
+      const decision = decideRun(
+        baseInput({
+          eventAction: action,
+          pr: defaultPr({ headSha: "head-sha", eventAction: action }),
+          ledger: reviewedLedger({ last_reviewed_head_sha: "head-sha" }),
+        }),
+      );
+      expect(decision).toMatchObject({
+        shouldRun: false,
+        reason: "same-head",
+        trigger: action,
+      });
+    }
+  });
+
+  test("ready to draft to ready on the same head does not review twice or increment the round", () => {
+    const ledger = reviewedLedger({
+      round: 1,
+      last_reviewed_head_sha: "head-sha",
+      last_reviewed_change_hash: "change-hash",
+    });
+    for (const action of ["ready_for_review", "opened"] as const) {
+      const decision = decideRun(
+        baseInput({
+          eventAction: action,
+          pr: defaultPr({ headSha: "head-sha", eventAction: action }),
+          ledger,
+          changeHash: "change-hash",
+        }),
+      );
+      expect(decision.shouldRun).toBe(false);
+      expect(decision.reason).toBe("same-head");
+    }
+  });
+
+  test("opened and ready_for_review skip as no-change when the diff hash is unchanged", () => {
+    for (const action of ["opened", "ready_for_review"] as const) {
+      const decision = decideRun(
+        baseInput({
+          eventAction: action,
+          pr: defaultPr({
+            headSha: "new-head",
+            eventAction: action,
+          }),
+          ledger: reviewedLedger({
+            last_reviewed_head_sha: "old-head",
+            last_reviewed_change_hash: "same-hash",
+          }),
+          changeHash: "same-hash",
+        }),
+      );
+      expect(decision).toMatchObject({
+        shouldRun: false,
+        reason: "no-change",
+        trigger: action,
+      });
+    }
+  });
+
+  test("opened and ready_for_review still run when thread state changed on the same diff hash", () => {
+    for (const action of ["opened", "ready_for_review"] as const) {
+      const decision = decideRun(
+        baseInput({
+          eventAction: action,
+          pr: defaultPr({ headSha: "new-head", eventAction: action }),
+          ledger: reviewedLedger({
+            last_reviewed_head_sha: "old-head",
+            last_reviewed_change_hash: "same-hash",
+          }),
+          changeHash: "same-hash",
+          hasOpenImportantStateChange: true,
+        }),
+      );
+      expect(decision).toMatchObject({
+        shouldRun: true,
+        reason: "run-full",
+        trigger: action,
+      });
+    }
+  });
+
+  test("opened and ready_for_review skip closed statuses before running", () => {
+    for (const action of ["opened", "ready_for_review"] as const) {
+      for (const status of [
+        "unsubscribed",
+        "converged",
+        "escalated",
+      ] as const) {
+        const decision = decideRun(
+          baseInput({
+            eventAction: action,
+            pr: defaultPr({ eventAction: action }),
+            ledger: reviewedLedger({ status }),
+          }),
+        );
+        expect(decision).toMatchObject({
+          shouldRun: false,
+          reason: status,
+          trigger: action,
+        });
+      }
+    }
+  });
+
+  test("the first opened or ready_for_review with no ledger still runs full", () => {
+    for (const action of ["opened", "ready_for_review"] as const) {
+      const decision = decideRun(
+        baseInput({
+          eventAction: action,
+          pr: defaultPr({ eventAction: action }),
+          ledger: makeLedger(),
+        }),
+      );
+      expect(decision).toMatchObject({
+        shouldRun: true,
+        reason: "run-full",
+        trigger: action,
+      });
+    }
+  });
+});

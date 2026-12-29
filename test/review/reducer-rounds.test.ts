@@ -249,3 +249,113 @@ describe("reducer round lifecycle", () => {
     expect(reduction.disposition.importantCount).toBe(0);
   });
 });
+
+describe("exact-fingerprint A -> B -> A oscillation", () => {
+  const fp = computeFingerprint({
+    file: "src/app.ts",
+    category: "correctness",
+    anchorLines: ["value.foo();"],
+  });
+
+  function fixedLedger(): Ledger {
+    return makeLedger({
+      round: 2,
+      status: "active",
+      last_reviewed_head_sha: "b-head",
+      last_reviewed_change_hash: "b-change",
+      findings: [
+        {
+          fingerprint: fp,
+          file: "src/app.ts",
+          category: "correctness",
+          severity: "Important",
+          status: "fixed",
+          first_seen_round: 1,
+          last_seen_round: 2,
+          fix_attempts: 1,
+          followup_replies: 0,
+          line_start: 3,
+          line_end: 3,
+          root_cause_class: "missing-null-check",
+          anchor_hash: anchorHash(["value.foo();"]),
+          summary: "value.foo() dereferences maybe()",
+        },
+      ],
+    });
+  }
+
+  function reductionFor(rawOscillationOf?: string) {
+    return reduceReview({
+      ledger: fixedLedger(),
+      pr: defaultPr({
+        headSha: "a-head-again",
+        eventAction: "synchronize",
+        labels: ["claude-review:auto"],
+      }),
+      config: defaultConfig(),
+      gate: defaultGate({
+        reason: "run-incremental",
+        trigger: "synchronize",
+        headSha: "a-head-again",
+        changeHash: fullDiff.changeHash,
+      }),
+      outcome: makeOutcome(
+        [
+          makeRawFinding({
+            file: "src/app.ts",
+            line_start: 3,
+            line_end: 3,
+            evidence: "value.foo() dereferences maybe() again",
+            ...(rawOscillationOf !== undefined
+              ? { oscillation_of: rawOscillationOf }
+              : {}),
+          }),
+        ],
+        { diff: fullDiff },
+      ),
+      fullDiff,
+      fixDiff: fullDiff,
+      existingThreads: [],
+    });
+  }
+
+  test("reverting to the exact same fingerprint is deferred as oscillation instead of suppressed", () => {
+    const reduction = reductionFor(fp);
+    expect(reduction.nextLedger.findings).toHaveLength(1);
+    const finding = reduction.nextLedger.findings[0]!;
+    expect(finding.fingerprint).toBe(fp);
+    expect(finding.status).toBe("deferred");
+    expect(finding.deferred_reason).toBe("oscillation");
+    expect(finding.last_seen_round).toBe(3);
+    expect(reduction.nextLedger.totals.suppressed_repeats).toBe(0);
+    expect(reduction.nextLedger.status).toBe("escalated");
+    expect(reduction.nextLedger.reason).toContain("Oscillation detected");
+    expect(
+      reduction.actions.filter((action) => action.type === "create-review"),
+    ).toHaveLength(0);
+    const actions = reduction.actions.map((action) => action.type);
+    expect(actions).toContain("remove-label");
+    const sticky = reduction.actions.find(
+      (action) => action.type === "upsert-sticky",
+    );
+    if (sticky?.type !== "upsert-sticky") throw new Error("expected sticky");
+    expect(sticky.body).toContain("Oscillation detected (A→B→A)");
+    expect(sticky.body).toContain("(deferred: oscillation)");
+    expect(reduction.disposition).toMatchObject({
+      verdict: "escalated",
+      importantCount: 0,
+      exitCode: 0,
+    });
+  });
+
+  test("a plain exact repeat of a fixed finding is still suppressed without oscillation", () => {
+    const reduction = reductionFor();
+    const finding = reduction.nextLedger.findings[0]!;
+    expect(finding.status).toBe("fixed");
+    expect(reduction.nextLedger.totals.suppressed_repeats).toBe(1);
+    expect(reduction.nextLedger.status).toBe("converged");
+    expect(
+      reduction.actions.filter((action) => action.type === "remove-label"),
+    ).toHaveLength(0);
+  });
+});

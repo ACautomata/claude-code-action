@@ -297,6 +297,7 @@ export class InMemoryGitHubPort implements GitHubPort {
   refShas = new Map<string, string>();
   prDiff: string | null;
   compareDiff: string | null;
+  authenticatedLogin: string | null;
   private nextId = 1000;
 
   constructor(
@@ -307,6 +308,7 @@ export class InMemoryGitHubPort implements GitHubPort {
       defaultBranch?: string;
       prDiff?: string | null;
       compareDiff?: string | null;
+      authenticatedLogin?: string | null;
     } = {},
   ) {
     this.pr =
@@ -333,14 +335,20 @@ export class InMemoryGitHubPort implements GitHubPort {
     this.defaultBranch = options.defaultBranch ?? "main";
     this.prDiff = options.prDiff ?? null;
     this.compareDiff = options.compareDiff ?? null;
+    this.authenticatedLogin = options.authenticatedLogin ?? null;
   }
 
-  addStickyComment(body: string, id = 42): void {
+  addStickyComment(
+    body: string,
+    id = 42,
+    authorLogin = "github-actions[bot]",
+    authorType = "Bot",
+  ): void {
     this.comments.unshift({
       id,
       body,
-      authorLogin: "github-actions[bot]",
-      authorType: "Bot",
+      authorLogin,
+      authorType,
     });
   }
 
@@ -466,6 +474,10 @@ export class InMemoryGitHubPort implements GitHubPort {
   ): Promise<string | null> {
     return this.compareDiff;
   }
+
+  async getAuthenticatedLogin(): Promise<string | null> {
+    return this.authenticatedLogin;
+  }
 }
 
 export class InMemoryGitPort implements GitPort {
@@ -517,13 +529,6 @@ export class InMemoryGitPort implements GitPort {
     const range = this.diffByRange.get(`${from}..${to}`);
     if (range !== undefined) return range;
     return this.diffText;
-  }
-
-  async fetchAndResolve(
-    _remoteRef: string,
-    localRef: string,
-  ): Promise<string | null> {
-    return this.revParse(localRef);
   }
 }
 

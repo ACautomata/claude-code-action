@@ -41,6 +41,11 @@ describe("Review Ledger", () => {
         suppressed_repeats: 0,
         out_of_delta_suppressed: 0,
       },
+      fixed_total: 0,
+      dismissed_total: 0,
+      first_round_completed: false,
+      first_round_passed: null,
+      first_round_open_important: null,
     });
   });
 

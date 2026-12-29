@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { findingMarker } from "../../src/review/formatter";
 import { parseLedgerFromComment } from "../../src/review/ledger";
 import { runPrepareReview } from "../../src/review/prepare-review";
 import { runPublishReview } from "../../src/review/publish-review";
+import type { ReviewThreadSnapshot } from "../../src/review/ports";
 import type { Ledger, LedgerFinding } from "../../src/review/types";
 import {
   defaultPr,
@@ -203,6 +205,174 @@ describe("@claude review", () => {
     expect(github.writeMethods()).not.toContain("addLabel");
     expect(github.writeMethods()).not.toContain("removeLabel");
     expect(publish.outputs.review_round).toBe("2");
+  });
+
+  test("after a reset, a full round still verifies open Important findings and passes when FIXED", async () => {
+    const fp = "a".repeat(64);
+    const ledger = reviewLedger({
+      round: 3,
+      status: "escalated",
+      last_reviewed_head_sha: "head-sha",
+      findings: [
+        openImportant({
+          fingerprint: fp,
+          first_seen_round: 1,
+          last_seen_round: 3,
+          thread_id: "PRRT_1",
+          thread_comment_id: 501,
+          summary: "value.foo() dereferences maybe()",
+        }),
+      ],
+    });
+    const thread: ReviewThreadSnapshot = {
+      id: "PRRT_1",
+      isResolved: false,
+      isOutdated: false,
+      path: "src/app.ts",
+      line: 3,
+      startedByUs: true,
+      comments: [
+        {
+          id: "PRRC_1",
+          databaseId: 501,
+          authorLogin: "github-actions[bot]",
+          authorType: "Bot",
+          body: `value.foo() dereferences maybe()\n\n${findingMarker(fp)}`,
+          isOurMarker: true,
+        },
+      ],
+    };
+    const github = new InMemoryGitHubPort({
+      pr: fakePr({ labels: ["claude-review:auto"] }),
+      threads: [thread],
+    });
+    github.addStickyComment(makeStickyBody(ledger));
+    const { prepare, publish } = await runFlow({
+      github,
+      event: makeIssueCommentEvent({ body: "@claude review" }),
+      structured: JSON.stringify({
+        findings: [],
+        verifications: [
+          {
+            fingerprint: fp,
+            verdict: "FIXED",
+            evidence: "value is now null-checked at src/app.ts:3",
+          },
+        ],
+      }),
+    });
+    expect(prepare.outputs.should_run).toBe("true");
+    expect(prepare.store.state?.gate).toMatchObject({
+      reason: "run-full",
+      resetBudget: true,
+    });
+    const prompt = prepare.outputs.prompt;
+    // Full discovery still happens, and the open finding is verified too.
+    expect(prompt).toContain("High-signal checklist");
+    expect(prompt).toContain(
+      "Closed-set verification of previously open Important findings",
+    );
+    expect(prompt).toContain(fp);
+    expect(prompt).toContain("FIXED");
+    expect(prompt).toContain("NOT_FIXED");
+    expect(prompt).toContain("DISMISSED_BY_REPLY");
+    expect(prompt).toContain("followup_reply");
+
+    expect(publish.outputs.review_verdict).toBe("pass");
+    expect(publish.outputs.review_round).toBe("1");
+    expect(publish.outputs.review_important_count).toBe("0");
+    const nextLedger = JSON.parse(publish.outputs.review_ledger) as Ledger;
+    expect(nextLedger.status).toBe("converged");
+    expect(nextLedger.round).toBe(1);
+    expect(nextLedger.findings[0]!.status).toBe("fixed");
+    expect(nextLedger.fixed_total).toBe(1);
+    expect(github.writeMethods()).toContain("resolveReviewThread");
+    expect(github.writeMethods()).not.toContain("createIssueComment");
+    expect(
+      github.writes.filter(
+        (write) => write.method === "createPullRequestReview",
+      ),
+    ).toHaveLength(0);
+  });
+
+  test("after a reset, NOT_FIXED keeps the finding open and counts the fresh round budget", async () => {
+    const fp = "a".repeat(64);
+    const ledger = reviewLedger({
+      round: 3,
+      status: "escalated",
+      last_reviewed_head_sha: "head-sha",
+      findings: [
+        openImportant({
+          fingerprint: fp,
+          first_seen_round: 1,
+          last_seen_round: 3,
+        }),
+      ],
+    });
+    const github = new InMemoryGitHubPort({
+      pr: fakePr({ labels: ["claude-review:auto"] }),
+    });
+    github.addStickyComment(makeStickyBody(ledger));
+    const git = new InMemoryGitPort();
+    const { prepare, publish } = await runFlow({
+      github,
+      git,
+      event: makeIssueCommentEvent({ body: "@claude review" }),
+      structured: JSON.stringify({
+        findings: [],
+        verifications: [
+          {
+            fingerprint: fp,
+            verdict: "NOT_FIXED",
+            evidence: "still unguarded",
+          },
+        ],
+      }),
+    });
+    expect(prepare.store.state?.gate.resetBudget).toBe(true);
+    expect(publish.outputs.review_verdict).toBe("fail");
+    expect(publish.outputs.review_round).toBe("1");
+    expect(publish.outputs.review_important_count).toBe("1");
+    const nextLedger = JSON.parse(publish.outputs.review_ledger) as Ledger;
+    expect(nextLedger.status).toBe("active");
+    expect(nextLedger.round).toBe(1);
+    expect(nextLedger.findings[0]!.status).toBe("open");
+    expect(github.writeMethods()).not.toContain("resolveReviewThread");
+
+    // The fresh budget counts the manual round as round 1; the next push is
+    // incremental round 2 with real changes.
+    github.pr = {
+      ...github.pr!,
+      headSha: "next-head",
+      labels: ["claude-review:auto"],
+    };
+    const nextStore = new MemoryStateStore();
+    const nextGit = new InMemoryGitPort({ diffText: OTHER_FILE_DIFF });
+    const nextPrepare = await runPrepareReview({
+      github,
+      git: nextGit,
+      store: nextStore,
+      env: baseEnv(),
+      event: makeEventPayload({ action: "synchronize" }),
+    });
+    expect(nextPrepare.outputs.should_run).toBe("true");
+    expect(nextStore.state?.ledgerBefore.round).toBe(1);
+    expect(nextStore.state?.gate.reason).toBe("run-incremental");
+    expect(nextPrepare.outputs.prompt).toContain("Incremental re-review");
+    expect(nextPrepare.outputs.prompt).toContain(fp);
+  });
+
+  test("a first full review with an empty ledger does not require verifications", async () => {
+    const github = new InMemoryGitHubPort();
+    const { prepare } = await runFlow({
+      github,
+      event: makeEventPayload({ action: "opened" }),
+    });
+    expect(prepare.outputs.should_run).toBe("true");
+    expect(prepare.outputs.prompt).toContain(
+      "There are no open Important findings",
+    );
+    expect(prepare.outputs.prompt).toContain("`verifications: []`");
   });
 
   test("resets an escalated ledger to active with a fresh round budget", async () => {

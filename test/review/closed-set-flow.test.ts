@@ -17,6 +17,8 @@ import {
   defaultPr,
   InMemoryGitHubPort,
   makeLedger,
+  makeOutcome,
+  makeRawFinding,
   makeState,
   MemoryStateStore,
   SAMPLE_DIFF,
@@ -489,6 +491,39 @@ describe("closed-set publish flow", () => {
     expect(result.outputs.review_important_count).toBe("0");
   });
 
+  test("an author-resolved thread is dismissed without a resolve write and enforce passes", async () => {
+    const github = new InMemoryGitHubPort({
+      threads: [ownThread({ resolved: true })],
+    });
+    github.pr = { ...github.pr!, headSha: "head-sha" };
+    const store = new MemoryStateStore();
+    const state = stateWith();
+    state.config = defaultConfig({ mode: "enforce" });
+    store.state = state;
+    const result = await runPublishReview({
+      github,
+      store,
+      env: {
+        REVIEW_MODE: "enforce",
+        STRUCTURED_OUTPUT: structured([]),
+        REVIEW_RUN_CONCLUSION: "success",
+      },
+    });
+    expect(
+      github.writes.filter((write) => write.method === "resolveReviewThread"),
+    ).toHaveLength(0);
+    expect(result.outputs.review_verdict).toBe("pass");
+    expect(result.outputs.review_important_count).toBe("0");
+    expect(result.exitCode).toBe(0);
+    const sticky = github.writes.find(
+      (write) => write.method === "createIssueComment",
+    );
+    expect(sticky).toBeDefined();
+    const parsed = parseLedgerFromComment(sticky!.args[1] as string);
+    expect(parsed.ledger.findings[0]!.status).toBe("dismissed");
+    expect(parsed.ledger.dismissed_total).toBe(1);
+  });
+
   test("follow-up reply is written once and blocked by followup_replies=1", async () => {
     const runWith = async (followupReplies: number) => {
       const github = new InMemoryGitHubPort({
@@ -530,5 +565,112 @@ describe("closed-set publish flow", () => {
         (write) => write.method === "replyToReviewComment",
       ),
     ).toHaveLength(0);
+  });
+});
+
+describe("author manually resolved threads", () => {
+  test("marks the open Important finding dismissed without resolving again", () => {
+    const reduction = reduceReview(
+      incrementalInput(outcomeWith([]), {}, {}, ownThread({ resolved: true })),
+    );
+    const finding = reduction.nextLedger.findings[0]!;
+    expect(finding.status).toBe("dismissed");
+    expect(finding.thread_id).toBe("PRRT_own");
+    expect(finding.summary).toBe("value.foo() dereferences maybe()");
+    expect(finding.last_seen_round).toBe(2);
+    expect(reduction.nextLedger.dismissed_total).toBe(1);
+    expect(reduction.nextLedger.status).toBe("converged");
+    expect(actionsOfType(reduction.actions, "resolve-thread")).toHaveLength(0);
+    expect(actionsOfType(reduction.actions, "reply-to-thread")).toHaveLength(0);
+    expect(reduction.disposition).toMatchObject({
+      verdict: "pass",
+      importantCount: 0,
+      exitCode: 0,
+    });
+  });
+
+  test("enforce mode passes after the author resolves our thread", () => {
+    const reduction = reduceReview(
+      incrementalInput(
+        outcomeWith([]),
+        { config: defaultConfig({ mode: "enforce" }) },
+        {},
+        ownThread({ resolved: true }),
+      ),
+    );
+    expect(reduction.disposition).toMatchObject({
+      verdict: "pass",
+      importantCount: 0,
+      exitCode: 0,
+    });
+  });
+
+  test("does not dismiss on a foreign resolved thread", () => {
+    const reduction = reduceReview(
+      incrementalInput(
+        outcomeWith([]),
+        {},
+        { thread_id: "PRRT_human", thread_comment_id: 503 },
+        ownThread({
+          id: "PRRT_human",
+          resolved: true,
+          startedByUs: false,
+          marker: false,
+        }),
+      ),
+    );
+    expect(reduction.nextLedger.findings[0]!.status).toBe("open");
+  });
+
+  test("a verified fix is more precise than manual resolution", () => {
+    const reduction = reduceReview(
+      incrementalInput(
+        outcomeWith([verification()]),
+        {},
+        {},
+        ownThread({ resolved: true }),
+      ),
+    );
+    expect(reduction.nextLedger.findings[0]!.status).toBe("fixed");
+    expect(reduction.nextLedger.fixed_total).toBe(1);
+    expect(reduction.nextLedger.dismissed_total).toBe(0);
+    expect(actionsOfType(reduction.actions, "resolve-thread")).toHaveLength(0);
+  });
+
+  test("a regression with a changed anchor inside the fix diff reopens a dismissed finding", () => {
+    const resolvedRound = reduceReview(
+      incrementalInput(outcomeWith([]), {}, {}, ownThread({ resolved: true })),
+    );
+    expect(resolvedRound.nextLedger.findings[0]!.status).toBe("dismissed");
+    const regression = reduceReview({
+      ledger: resolvedRound.nextLedger,
+      pr: defaultPr({ headSha: "head-3", eventAction: "synchronize" }),
+      config: defaultConfig({ maxRounds: 5 }),
+      gate: defaultGate({
+        reason: "run-incremental",
+        trigger: "synchronize",
+        headSha: "head-3",
+        changeHash: diff.changeHash,
+      }),
+      outcome: makeOutcome(
+        [
+          makeRawFinding({
+            file: "src/app.ts",
+            line_start: 2,
+            line_end: 2,
+            evidence: "regression reintroduced the null dereference",
+          }),
+        ],
+        { diff },
+      ),
+      fullDiff: diff,
+      fixDiff: diff,
+      existingThreads: [ownThread({ resolved: true })],
+    });
+    const reopened = regression.nextLedger.findings[0]!;
+    expect(reopened.status).toBe("open");
+    expect(reopened.last_seen_round).toBe(3);
+    expect(actionsOfType(regression.actions, "create-review")).toHaveLength(1);
+    expect(regression.disposition.verdict).toBe("fail");
   });
 });

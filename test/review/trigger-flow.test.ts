@@ -454,3 +454,70 @@ describe("non-command events stay out of review mode", () => {
     }
   });
 });
+
+describe("ready_for_review same-state skips in the full flow", () => {
+  test("ready_for_review on the already reviewed head skips and preserves the ledger", async () => {
+    const ledger = existingLedger({
+      round: 1,
+      last_reviewed_head_sha: "head-sha",
+      last_reviewed_change_hash: "sample-diff-hash",
+    });
+    const github = new InMemoryGitHubPort({
+      pr: fakePr({
+        headSha: "head-sha",
+        labels: [],
+        eventAction: "ready_for_review",
+      }),
+    });
+    github.addStickyComment(makeStickyBody(ledger));
+    const before = github.comments[0]!.body;
+    const { prepare, publish } = await runFlow({
+      github,
+      event: makeEventPayload({ action: "ready_for_review" }),
+    });
+    expect(prepare.outputs.should_run).toBe("false");
+    expect(prepare.outputs.prompt).toBe("");
+    expect(prepare.store.state?.gate).toMatchObject({
+      shouldRun: false,
+      reason: "same-head",
+      trigger: "ready_for_review",
+    });
+    expect(publish.outputs.review_verdict).toBe("skipped");
+    expect(publish.exitCode).toBe(0);
+    expect(github.writes).toEqual([]);
+    expect(github.comments[0]!.body).toBe(before);
+    expect(JSON.parse(publish.outputs.review_ledger)).toEqual(ledger);
+  });
+
+  test("ready_for_review with a new head but unchanged diff hash skips as no-change", async () => {
+    const diffHash = (await import("../../src/review/diff")).parseUnifiedDiff(
+      SAMPLE_DIFF,
+    ).changeHash;
+    const ledger = existingLedger({
+      round: 1,
+      last_reviewed_head_sha: "old-head",
+      last_reviewed_change_hash: diffHash,
+    });
+    const github = new InMemoryGitHubPort({
+      pr: fakePr({
+        headSha: "rebased-head",
+        labels: [],
+        eventAction: "ready_for_review",
+      }),
+    });
+    github.addStickyComment(makeStickyBody(ledger));
+    const { prepare, publish } = await runFlow({
+      github,
+      event: makeEventPayload({ action: "ready_for_review" }),
+    });
+    expect(prepare.outputs.should_run).toBe("false");
+    expect(prepare.store.state?.gate).toMatchObject({
+      shouldRun: false,
+      reason: "no-change",
+      trigger: "ready_for_review",
+    });
+    expect(publish.outputs.review_verdict).toBe("skipped");
+    expect(github.writes).toEqual([]);
+    expect(JSON.parse(publish.outputs.review_ledger)).toEqual(ledger);
+  });
+});

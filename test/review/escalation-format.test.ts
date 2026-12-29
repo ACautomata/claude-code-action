@@ -56,6 +56,11 @@ function escalationLedger(overrides: Partial<Ledger> = {}): Ledger {
       suppressed_repeats: 0,
       out_of_delta_suppressed: 0,
     },
+    fixed_total: 1,
+    dismissed_total: 0,
+    first_round_completed: true,
+    first_round_passed: false,
+    first_round_open_important: 2,
     ...overrides,
   };
 }

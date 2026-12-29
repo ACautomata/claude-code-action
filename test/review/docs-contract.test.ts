@@ -146,6 +146,30 @@ describe("automated code review docs contract", () => {
     });
   });
 
+  test("review_ledger description matches the skip and no-ledger behavior", () => {
+    const description = metadata.outputs.review_ledger?.description ?? "";
+    expect(description).toContain("empty ledger");
+    expect(description).toContain("preserved");
+  });
+
+  test("documents metrics, identity, manual thread resolution and skip rules", () => {
+    for (const required of [
+      "fixed_total",
+      "dismissed_total",
+      "first_round_completed",
+      "first_round_passed",
+      "first_round_open_important",
+      "**Metrics**",
+      "GET /user",
+      "manually resolves",
+      "same-head",
+      "no-change",
+      "oscillation",
+    ]) {
+      expect(docs).toContain(required);
+    }
+  });
+
   test("README links to the code review guide", () => {
     expect(read("README.md")).toContain("./docs/code-review.md");
   });
