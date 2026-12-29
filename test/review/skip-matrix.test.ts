@@ -90,6 +90,38 @@ describe("decideRun pull_request matrix", () => {
     });
   });
 
+  test("reopened runs a full review without touching the label", () => {
+    const decision = decideRun(
+      baseInput({
+        eventAction: "reopened",
+        pr: defaultPr({ eventAction: "reopened" }),
+      }),
+    );
+    expect(decision).toMatchObject({
+      shouldRun: true,
+      reason: "run-full",
+      trigger: "reopened",
+      addSubscriptionLabel: false,
+      removeSubscriptionLabel: false,
+      resetBudget: false,
+    });
+  });
+
+  test("reopened on an already reviewed head skips as same-head", () => {
+    const decision = decideRun(
+      baseInput({
+        eventAction: "reopened",
+        pr: defaultPr({ headSha: "head-sha", eventAction: "reopened" }),
+        ledger: reviewedLedger({ last_reviewed_head_sha: "head-sha" }),
+      }),
+    );
+    expect(decision).toMatchObject({
+      shouldRun: false,
+      reason: "same-head",
+      trigger: "reopened",
+    });
+  });
+
   test("draft pull requests skip without running", () => {
     const decision = decideRun(baseInput({ pr: defaultPr({ isDraft: true }) }));
     expect(decision).toMatchObject({

@@ -112,6 +112,7 @@ describe("automated code review docs contract", () => {
     expect(workflow.on?.pull_request?.types).toEqual([
       "opened",
       "ready_for_review",
+      "reopened",
       "synchronize",
     ]);
     const step = reviewActionStep(workflow);

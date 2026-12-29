@@ -20,7 +20,8 @@ behavior is unchanged.
 Use the ready-to-copy workflow examples and start here:
 
 - [`examples/code-review.yml`](../examples/code-review.yml): automatic review
-  on `pull_request` (`opened`, `ready_for_review`, `synchronize`).
+  on `pull_request` (`opened`, `ready_for_review`, `reopened`,
+  `synchronize`).
 - [`examples/code-review-commands.yml`](../examples/code-review-commands.yml):
   manual `@claude review` commands on `issue_comment` (`created`).
 - [`examples/REVIEW.md`](../examples/REVIEW.md): repository review rules
@@ -330,19 +331,21 @@ event types below and let the action decide.
 
 ### `pull_request` events
 
-The supported actions are `opened`, `ready_for_review`, and `synchronize`. Any
-other action or event name is skipped as `unsupported-event` with zero writes.
+The supported actions are `opened`, `ready_for_review`, `reopened`, and
+`synchronize`. `reopened` follows the same full-review path as `opened` and
+`ready_for_review`; any other action or event name is skipped as
+`unsupported-event` with zero writes.
 Review commands never fall back to tag/agent mode: when `review: true`, a
 non-command comment skips as `not-command` instead of running the normal
 `@claude` tag flow.
 
 | Situation                                                                                                                                   | Behavior                                                                                                                                                                                                                                                 |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `opened` or `ready_for_review`, non-draft, fork allowed, no prior review state                                                              | Round 1 full PR review. Does not add or remove the subscription label. Subsequent pushes are not reviewed automatically until subscribed.                                                                                                                |
-| `opened` or `ready_for_review` when the ledger already reviewed the same head                                                               | Skipped as `same-head`, zero writes, existing ledger preserved. A `ready_for_review` → draft → `ready_for_review` cycle on the same head does not review twice or increment the round.                                                                   |
-| `opened` or `ready_for_review` when the diff change hash equals the last reviewed hash                                                      | Skipped as `no-change`, zero writes, existing ledger preserved (unless an open `Important` thread changed state, which runs the review).                                                                                                                 |
-| `opened`, `ready_for_review`, or `synchronize` when ledger status is `unsubscribed`, `converged`, or `escalated`                            | Skipped with that status reason, zero writes (draft and fork refusals are checked first).                                                                                                                                                                |
-| Draft PR (`opened`, `ready_for_review`, or `synchronize`)                                                                                   | Skipped as `draft`, zero writes, existing ledger preserved. `@claude review stop` still works on drafts.                                                                                                                                                 |
+| `opened`, `ready_for_review`, or `reopened`, non-draft, fork allowed, no prior review state                                                 | Round 1 full PR review. Does not add or remove the subscription label. Subsequent pushes are not reviewed automatically until subscribed.                                                                                                                |
+| `opened`, `ready_for_review`, or `reopened` when the ledger already reviewed the same head                                                  | Skipped as `same-head`, zero writes, existing ledger preserved. A `ready_for_review` → draft → `ready_for_review` cycle on the same head does not review twice or increment the round.                                                                   |
+| `opened`, `ready_for_review`, or `reopened` when the diff change hash equals the last reviewed hash                                         | Skipped as `no-change`, zero writes, existing ledger preserved (unless an open `Important` thread changed state, which runs the review).                                                                                                                 |
+| `opened`, `ready_for_review`, `reopened`, or `synchronize` when ledger status is `unsubscribed`, `converged`, or `escalated`                | Skipped with that status reason, zero writes (draft and fork refusals are checked first).                                                                                                                                                                |
+| Draft PR (`opened`, `ready_for_review`, `reopened`, or `synchronize`)                                                                       | Skipped as `draft`, zero writes, existing ledger preserved. `@claude review stop` still works on drafts.                                                                                                                                                 |
 | Fork PR with `allow_fork_prs` not `"true"`                                                                                                  | Skipped as `fork-refused`, zero writes. The existing run step also refuses fork PRs by default.                                                                                                                                                          |
 | `synchronize` with no subscription label (or ledger status `unsubscribed`)                                                                  | Skipped as `unsubscribed`, zero writes.                                                                                                                                                                                                                  |
 | `synchronize` when ledger status is `converged`                                                                                             | Skipped as `converged`, zero writes.                                                                                                                                                                                                                     |
@@ -352,8 +355,9 @@ non-command comment skips as `not-command` instead of running the normal
 | `synchronize` while subscribed and active, with real changes                                                                                | Incremental review: next round (2, 3, ...) focused on the fix diff and closed-set verification of open `Important` findings.                                                                                                                             |
 | Active ledger already at or over `review_max_rounds` with open `Important` on a subscribed push                                             | Escalation-only publish without running Claude: removes the subscription label, updates or creates the sticky escalation summary, verdict `escalated` (exit `1` in `enforce` when open `Important` > 0, else `0`).                                       |
 
-The subscription label is checked on the PR itself; an `opened` or
-`ready_for_review` review does not add it, so by default a PR gets one full
+The subscription label is checked on the PR itself; an `opened`,
+`ready_for_review`, or `reopened` review does not add it, so by default a PR
+gets one full
 review and stops unless someone subscribes it (for example with
 `@claude review always`) or issues a manual `@claude review`. A subscribed
 `synchronize` on a PR that has no ledger yet runs a full round 1 review.
@@ -418,7 +422,8 @@ findings. Only findings with confidence at least `0.8` survive, and only
 shown only in the summary (at most the effective Nit cap), and `Pre-existing`
 findings are counted only and never posted inline. A full review with an empty
 ledger returns `verifications: []`; a later full review (manual `@claude
-review`, an `escalated` budget reset, or `opened`/`ready_for_review` with an
+review`, an `escalated` budget reset, or `opened`/`ready_for_review`/`reopened`
+with an
 existing ledger) still performs full discovery **and** verifies every open
 `Important` finding with the same closed-set rules below. A missing
 verification is treated conservatively as `NOT_FIXED`.
@@ -450,7 +455,8 @@ Deterministic publishing rules:
   open `Important` finding (so it does not block or fail). It increments
   `out_of_delta_suppressed` and is shown transparently in the sticky summary
   under **Suppressed** and a collapsed **Out-of-delta findings not posted**
-  list. A manual full review (`@claude review`, or `opened`/`ready_for_review`)
+  list. A manual full review (`@claude review`, or
+  `opened`/`ready_for_review`/`reopened`)
   is not delta-limited, and closed-set verification of existing findings is
   exempt from the anchor gate.
 - **Same-class aggregation**: `Important` findings that share the same
@@ -800,7 +806,7 @@ required status check and it will report success on those PRs. Do not add a
 job-level `if:` (or `paths:` workflow filter) to skip those cases: a skipped
 job may stay pending or fail to report success as a required check. Keep the
 workflow triggered on `pull_request` with `[opened, ready_for_review,
-synchronize]`, and let the action skip internally. A fatal configuration error
+reopened, synchronize]`, and let the action skip internally. A fatal configuration error
 fails in both modes and will fail a required check even in `observe`.
 
 ### Concurrency

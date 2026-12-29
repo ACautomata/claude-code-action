@@ -51,6 +51,7 @@ export type Side = (typeof SIDES)[number];
 export const TRIGGER_KINDS = [
   "opened",
   "ready_for_review",
+  "reopened",
   "synchronize",
   "command_review",
   "command_always",

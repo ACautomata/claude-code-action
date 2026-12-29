@@ -5,7 +5,7 @@
 # identity federation; see docs/code-review.md).
 #
 # This workflow reviews each pull request when it opens, becomes ready for
-# review, or receives a new push. Draft PRs, unchanged diffs, and pushes without
+# review, is reopened, or receives a new push. Draft PRs, unchanged diffs, and pushes without
 # the subscription label are skipped inside the action with a successful run,
 # so the job can be used as a required status check without workflow-level `if`
 # filters. See docs/code-review.md for the full guide.
@@ -14,7 +14,7 @@ name: Automated Code Review
 
 on:
   pull_request:
-    types: [opened, ready_for_review, synchronize]
+    types: [opened, ready_for_review, reopened, synchronize]
 
 # Keep one review per pull request and never cancel one in progress: the action
 # records its Review Ledger in the pull request's sticky summary comment.

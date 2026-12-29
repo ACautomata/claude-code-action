@@ -151,6 +151,25 @@ describe("pull_request trigger matrix in the prepare/publish flow", () => {
     expect(github.writeMethods()).not.toContain("addLabel");
   });
 
+  test("reopened review does not add the subscription label", async () => {
+    const github = new InMemoryGitHubPort({
+      pr: fakePr({ eventAction: "reopened" }),
+    });
+    const { prepare, publish } = await runFlow({
+      github,
+      event: makeEventPayload({ action: "reopened" }),
+    });
+    expect(prepare.outputs.should_run).toBe("true");
+    expect(prepare.store.state?.gate).toMatchObject({
+      shouldRun: true,
+      reason: "run-full",
+      trigger: "reopened",
+    });
+    expect(publish.outputs.review_verdict).toBe("pass");
+    expect(github.writeMethods()).not.toContain("addLabel");
+    expect(github.writeMethods()).not.toContain("removeLabel");
+  });
+
   test("draft PRs skip, preserve the ledger and write nothing", async () => {
     const ledger = existingLedger({ round: 2 });
     const github = new InMemoryGitHubPort({

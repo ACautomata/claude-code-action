@@ -146,6 +146,7 @@ function triggerForAction(action: string | undefined): TriggerKind {
   if (
     action === "opened" ||
     action === "ready_for_review" ||
+    action === "reopened" ||
     action === "synchronize"
   ) {
     return action;
@@ -293,6 +294,7 @@ export function decideRun(input: DecideRunInput): GateDecision {
   if (
     action !== "opened" &&
     action !== "ready_for_review" &&
+    action !== "reopened" &&
     action !== "synchronize"
   ) {
     return { ...gate, reason: "unsupported-event" };
@@ -305,7 +307,11 @@ export function decideRun(input: DecideRunInput): GateDecision {
     return { ...gate, reason: "fork-refused" };
   }
 
-  if (action === "opened" || action === "ready_for_review") {
+  if (
+    action === "opened" ||
+    action === "ready_for_review" ||
+    action === "reopened"
+  ) {
     const statusSkip = statusSkipReason(ledger);
     if (statusSkip) {
       return { ...gate, reason: statusSkip, trigger: action };
