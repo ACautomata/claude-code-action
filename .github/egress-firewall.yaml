@@ -8,7 +8,7 @@ allow:
   # claude-review.yml
   - api.anthropic.com
   # Zhipu GLM Anthropic-compatible endpoint used as ANTHROPIC_BASE_URL in claude.yml,
-  # claude-review.yml and issue-triage.yml
+  # claude-review.yml, issue-triage.yml and the five test-*.yml workflows
   - open.bigmodel.cn
   # GitHub API: calls made by the Claude Code action, by gh in scripts/gh.sh and
   # scripts/edit-issue-labels.sh, and by the /review-pr command
