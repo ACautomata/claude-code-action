@@ -1,0 +1,7 @@
+{
+  "upstream_repo": "https://github.com/anthropics/claude-code-action",
+  "upstream_branch": "main",
+  "last_synced_upstream_sha": "b4703608000d30d6a111cd21abd87d051ab75da9",
+  "synced_at": "2026-12-30",
+  "note": "Baseline SHA of last upstream sync; next sync performs a 3-way merge from this recorded upstream base."
+}
