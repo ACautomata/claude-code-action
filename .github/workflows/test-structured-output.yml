@@ -30,7 +30,7 @@ env:
 jobs:
   test-basic-types:
     name: Test Basic Type Conversions
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:
@@ -91,7 +91,7 @@ jobs:
 
   test-complex-types:
     name: Test Arrays and Objects
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:
@@ -144,7 +144,7 @@ jobs:
 
   test-edge-cases:
     name: Test Edge Cases
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:
@@ -205,7 +205,7 @@ jobs:
 
   test-name-sanitization:
     name: Test Output Name Sanitization
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:
@@ -247,7 +247,7 @@ jobs:
 
   test-execution-file-structure:
     name: Test Execution File Format
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:

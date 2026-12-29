@@ -18,20 +18,25 @@ jobs:
 
   test-base-action:
     uses: ./.github/workflows/test-base-action.yml
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
   test-custom-executables:
     uses: ./.github/workflows/test-custom-executables.yml
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${ secrets.ANTHROPIC_API_KEY }
 
   test-mcp-servers:
     uses: ./.github/workflows/test-mcp-servers.yml
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${ secrets.ANTHROPIC_API_KEY }
 
   test-settings:
     uses: ./.github/workflows/test-settings.yml
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${ secrets.ANTHROPIC_API_KEY }
 
   test-structured-output:
     uses: ./.github/workflows/test-structured-output.yml
-    secrets: inherit
+    secrets:
+      ANTHROPIC_API_KEY: ${ secrets.ANTHROPIC_API_KEY }

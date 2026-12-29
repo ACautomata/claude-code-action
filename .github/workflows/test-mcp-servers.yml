@@ -29,7 +29,7 @@ env:
 
 jobs:
   test-mcp-integration:
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:
@@ -109,7 +109,7 @@ jobs:
           echo "✓ All MCP server checks passed!"
 
   test-mcp-config-flag:
-    # Skip on fork PRs since they can't mint the OIDC token used for Claude API auth
+    # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
     steps:

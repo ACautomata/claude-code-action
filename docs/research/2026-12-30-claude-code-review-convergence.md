@@ -176,7 +176,8 @@ Report at most five Nits per review.
 
 3. **给 reviewer 注入“禁止重报”上下文，但留出修复失败的例外口**（`llm.py` 逐字 prompt，`prev_section`）：
 
-   > `PREVIOUS FINDINGS (already surfaced to the developer earlier this turn — DO NOT re-flag):` > `The exact findings below were already shown to the developer, who has either fixed them or acknowledged them as not applicable. DO NOT report any finding whose (filePath, category) pair matches an entry below — it was already handled. The vulnerableCode may differ slightly from what you see now (diff context lines shift between fires) — match on file + category, not exact code bytes. ONLY re-flag a (filePath, category) from this list if the code at that location was CHANGED since the prior review and the change is an incomplete fix or introduces a new issue.`
+   > `PREVIOUS FINDINGS (already surfaced to the developer earlier this turn — DO NOT re-flag):`  
+   > `The exact findings below were already shown to the developer, who has either fixed them or acknowledged them as not applicable. DO NOT report any finding whose (filePath, category) pair matches an entry below — it was already handled. The vulnerableCode may differ slightly from what you see now (diff context lines shift between fires) — match on file + category, not exact code bytes. ONLY re-flag a (filePath, category) from this list if the code at that location was CHANGED since the prior review and the change is an incomplete fix or introduces a new issue.`
 
    注意设计逻辑：模型被告知哪些条目是它上一轮已经报过的（`prompted` 集合），因此**如果它再次报同一个 `(filePath, category)`，就代表“上一次修得不对/没修好”**，这种重报是有意保留的信号；代码层只过滤掉它没被告知的并发 race delta（`_dedup_against_state` 中 `race_delta = seen_now - prompted`）。
 
@@ -219,13 +220,16 @@ Report at most five Nits per review.
 4. **对抗式证伪 prompt 原文（`security-guidance` `review_api.py` 的 `build_refute_prompt`）**——这是比“打个置信度分”更可靠的过滤器：
 
    > `"Now adversarially try to DISPROVE each one. ... REFUTE if ..."`（要求先找 attacker 与 victim）
-   > `"off_diff" candidates require STRICTER evidence: you must identify the specific +/- line in the diff that ENABLES the off-diff sink (a removed guard, a new caller, a changed argument feeding it). If you cannot name that enabling diff line, REFUTE the off_diff candidate.` > `"- PRE-EXISTING: the cited vulnerableCode does NOT appear on any + line in the DIFF block above — it is unchanged context in a touched file. The diff did not introduce it."` > `"- A sanitizer/validator/authz check prevents the described exploit. A comment that only says it happens elsewhere is not evidence."`
+   > `"off_diff" candidates require STRICTER evidence: you must identify the specific +/- line in the diff that ENABLES the off-diff sink (a removed guard, a new caller, a changed argument feeding it). If you cannot name that enabling diff line, REFUTE the off_diff candidate.`  
+   > `"- PRE-EXISTING: the cited vulnerableCode does NOT appear on any + line in the DIFF block above — it is unchanged context in a touched file. The diff did not introduce it."`  
+   > `"- A sanitizer/validator/authz check prevents the described exploit. A comment that only says it happens elsewhere is not evidence."`
 
    另一个重要经验：官方代码注释解释为什么**不在证伪前就把 medium 候选滤掉**——“keep medium-severity candidates through self-refute — that pass is the real precision gate … Filtering to high/critical before refute drops most real findings; the eval-validated config keeps mediums through to the final output.” 即**召回阶段宽进，证伪阶段严出**，而不是靠调高召回 prompt 的阈值。
 
 5. **Prompt 层禁止“先修一轮找新问题，再修一轮又找新问题”的无界循环**：
    官方 12 月博客给 pre-PR 双 agent review 的 prompt 最后直接写死 **“One round is enough.”**（[2026-12-16](https://claude.dev/blog/rethinking-claude-code-best-practices/)）：
-   > `Before you open the PR, give one subagent the task and the diff, and have it report everything it finds using the REVIEW.md on our default branch. Then have one more check those findings against the code.` > `Fix the ones that hold up, and list the rest in the PR with the reason. One round is enough.`
+   > `Before you open the PR, give one subagent the task and the diff, and have it report everything it finds using the REVIEW.md on our default branch. Then have one more check those findings against the code.`  
+   > `Fix the ones that hold up, and list the rest in the PR with the reason. One round is enough.`
 
 ---
 
