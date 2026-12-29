@@ -6,12 +6,88 @@ interface ChangeEntry {
   content: string;
 }
 
+interface PendingFile {
+  oldPath?: string;
+  newPath?: string;
+  isNew: boolean;
+  isDeleted: boolean;
+  renameFrom?: string;
+  renameTo?: string;
+  binary: boolean;
+}
+
+function emptyPending(): PendingFile {
+  return {
+    oldPath: undefined,
+    newPath: undefined,
+    isNew: false,
+    isDeleted: false,
+    renameFrom: undefined,
+    renameTo: undefined,
+    binary: false,
+  };
+}
+
+function unquotePath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\(["\\])/g, "$1")
+      .replace(/\\t/g, "\t")
+      .replace(/\\n/g, "\n");
+  }
+  return trimmed;
+}
+
+function parseHeaderPath(raw: string): string {
+  const withoutTab = raw.split("\t")[0]!;
+  return stripDiffPrefix(unquotePath(withoutTab));
+}
+
 function stripDiffPrefix(value: string): string {
   const withoutTab = value.split("\t")[0]!;
   if (withoutTab.startsWith("a/") || withoutTab.startsWith("b/")) {
     return normalizePath(withoutTab.slice(2));
   }
   return normalizePath(withoutTab);
+}
+
+function parseDiffGitLine(line: string): {
+  oldPath?: string;
+  newPath?: string;
+} {
+  const rest = line.slice("diff --git ".length).trimEnd();
+  const quoted = rest.match(/^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/);
+  if (quoted) {
+    const oldPath = stripDiffPrefix(unquotePath(quoted[1]!));
+    const newPath = stripDiffPrefix(unquotePath(quoted[2]!));
+    return oldPath ? { oldPath, newPath } : { newPath };
+  }
+  const separators: number[] = [];
+  let separator = rest.indexOf(" b/");
+  while (separator > 0) {
+    separators.push(separator);
+    separator = rest.indexOf(" b/", separator + 1);
+  }
+  if (separators.length > 0) {
+    // Prefer the split whose two sides name the same path so paths containing
+    // spaces still parse for non-rename changes.
+    let chosen = separators[0]!;
+    for (const candidate of separators) {
+      if (
+        stripDiffPrefix(rest.slice(0, candidate)) ===
+        stripDiffPrefix(rest.slice(candidate + 1))
+      ) {
+        chosen = candidate;
+        break;
+      }
+    }
+    const oldPath = stripDiffPrefix(rest.slice(0, chosen));
+    const newPath = stripDiffPrefix(rest.slice(chosen + 1));
+    return { oldPath, newPath };
+  }
+  return {};
 }
 
 function parseHunkHeader(line: string): {
@@ -30,6 +106,28 @@ function parseHunkHeader(line: string): {
   };
 }
 
+function looksLikeFileHeaderPair(lines: string[], index: number): boolean {
+  const line = lines[index];
+  const next = lines[index + 1];
+  if (!line || !next) return false;
+  if (!line.startsWith("--- ") || !next.startsWith("+++ ")) return false;
+  const oldPath = line.slice(4).trim();
+  const newPath = next.slice(4).trim();
+  if (!oldPath || !newPath) return false;
+  const oldIsPath = oldPath === "/dev/null" || oldPath.startsWith("a/");
+  const newIsPath = newPath === "/dev/null" || newPath.startsWith("b/");
+  if (!oldIsPath && !newIsPath) return false;
+  const after = lines[index + 2];
+  return (
+    after === undefined ||
+    after === "" ||
+    after.startsWith("@@ ") ||
+    after.startsWith("diff --git ") ||
+    after.startsWith("Binary files ") ||
+    after.startsWith("GIT binary patch")
+  );
+}
+
 export function parseUnifiedDiff(text: string): DiffIndex {
   const files: Record<string, DiffFileEntry> = {};
   const changes = new Map<string, ChangeEntry[]>();
@@ -38,25 +136,13 @@ export function parseUnifiedDiff(text: string): DiffIndex {
   let currentPath: string | null = null;
   let currentChangeKey: string | null = null;
   let inHunk = false;
+  let inBinaryPatch = false;
   let oldLine = 0;
   let newLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
-  let hasDiffGit = false;
-  let pendingOldPath: string | undefined;
-  let pendingNewPath: string | undefined;
-  let pendingIsNew = false;
-  let pendingIsDeleted = false;
-  let pendingRenameFrom: string | undefined;
-  let pendingRenameTo: string | undefined;
-
-  const resetPending = () => {
-    pendingOldPath = undefined;
-    pendingNewPath = undefined;
-    pendingIsNew = false;
-    pendingIsDeleted = false;
-    pendingRenameFrom = undefined;
-    pendingRenameTo = undefined;
-  };
+  let pending: PendingFile = emptyPending();
 
   const beginFile = (
     path: string,
@@ -64,10 +150,12 @@ export function parseUnifiedDiff(text: string): DiffIndex {
     status: DiffFileEntry["status"],
   ) => {
     const normalized = normalizePath(path);
+    const normalizedOld =
+      oldPath !== undefined ? normalizePath(oldPath) : undefined;
     const entry: DiffFileEntry = {
       oldPath:
-        oldPath && normalizePath(oldPath) !== normalized
-          ? normalizePath(oldPath)
+        normalizedOld !== undefined && normalizedOld !== normalized
+          ? normalizedOld
           : undefined,
       status,
       added: [],
@@ -85,22 +173,49 @@ export function parseUnifiedDiff(text: string): DiffIndex {
     inHunk = false;
   };
 
+  const flushPending = () => {
+    const oldPath = pending.renameFrom ?? pending.oldPath;
+    const newPath = pending.renameTo ?? pending.newPath;
+    if (!oldPath && !newPath) return;
+    let path: string;
+    let status: DiffFileEntry["status"];
+    let entryOldPath: string | undefined;
+    if (pending.isDeleted) {
+      path = oldPath ?? newPath!;
+      status = "deleted";
+    } else if (pending.isNew) {
+      path = newPath ?? oldPath!;
+      status = "added";
+    } else {
+      path = newPath ?? oldPath!;
+      const renamed =
+        pending.renameFrom !== undefined ||
+        pending.renameTo !== undefined ||
+        (oldPath !== undefined &&
+          normalizePath(oldPath) !== normalizePath(path));
+      status = renamed ? "renamed" : "modified";
+      entryOldPath = oldPath;
+    }
+    beginFile(path, entryOldPath, status);
+  };
+
   for (let i = 0; i < lines.length; i++) {
-    let line = lines[i]!;
+    const line = lines[i]!;
 
     if (line.startsWith("diff --git ")) {
-      const match = line.match(/^diff --git a\/(.+) b\/(.+)$/);
-      resetPending();
-      if (match) {
-        pendingOldPath = match[1];
-        pendingNewPath = match[2];
-      }
-      hasDiffGit = true;
+      flushPending();
+      const parsed = parseDiffGitLine(line);
+      pending = emptyPending();
+      pending.oldPath = parsed.oldPath;
+      pending.newPath = parsed.newPath;
       currentPath = null;
       currentChangeKey = null;
       inHunk = false;
+      inBinaryPatch = false;
       continue;
     }
+
+    if (inBinaryPatch) continue;
 
     if (line.startsWith("@@ ")) {
       const hunk = parseHunkHeader(line);
@@ -108,144 +223,129 @@ export function parseUnifiedDiff(text: string): DiffIndex {
         files[currentPath]!.hunks.push(hunk);
         oldLine = hunk.oldStart;
         newLine = hunk.newStart;
-        inHunk = true;
+        oldRemaining = hunk.oldCount;
+        newRemaining = hunk.newCount;
+        inHunk = oldRemaining > 0 || newRemaining > 0;
+      } else if (!hunk) {
+        // A malformed hunk header does not open a hunk; recover on the next
+        // valid header or file section.
+        inHunk = false;
       }
       continue;
     }
 
-    // New file headers only appear outside hunks. A removed line may start
-    // with `--` inside a hunk, so detect the `---`/`+++` pair with lookahead.
-    if (inHunk && line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ")) {
+    if (inHunk && looksLikeFileHeaderPair(lines, i)) {
       inHunk = false;
     }
 
-    if (!inHunk) {
-      if (line.startsWith("new file mode")) {
-        pendingIsNew = true;
+    if (inHunk) {
+      if (line.startsWith("\\")) continue;
+      if (line.startsWith("+")) {
+        if (!currentPath || !files[currentPath]) continue;
+        const entry = files[currentPath]!;
+        const content = line.slice(1);
+        entry.added.push(newLine);
+        entry.newLines[String(newLine)] = content;
+        changes
+          .get(currentChangeKey ?? currentPath)
+          ?.push({ op: "+", content: content.trimEnd() });
+        newLine++;
+        newRemaining = Math.max(0, newRemaining - 1);
+        if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
         continue;
       }
-      if (line.startsWith("deleted file mode")) {
-        pendingIsDeleted = true;
+      if (line.startsWith("-")) {
+        if (!currentPath || !files[currentPath]) continue;
+        const entry = files[currentPath]!;
+        const content = line.slice(1);
+        entry.removed.push(oldLine);
+        changes
+          .get(currentChangeKey ?? currentPath)
+          ?.push({ op: "-", content: content.trimEnd() });
+        oldLine++;
+        oldRemaining = Math.max(0, oldRemaining - 1);
+        if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
         continue;
       }
-      if (line.startsWith("rename from ")) {
-        pendingRenameFrom = normalizePath(
-          line.slice("rename from ".length).trim(),
-        );
+      if (line.startsWith(" ")) {
+        if (!currentPath || !files[currentPath]) continue;
+        const entry = files[currentPath]!;
+        entry.newLines[String(newLine)] = line.slice(1);
+        newLine++;
+        oldLine++;
+        oldRemaining = Math.max(0, oldRemaining - 1);
+        newRemaining = Math.max(0, newRemaining - 1);
+        if (oldRemaining <= 0 && newRemaining <= 0) inHunk = false;
         continue;
       }
-      if (line.startsWith("rename to ")) {
-        pendingRenameTo = normalizePath(line.slice("rename to ".length).trim());
-        continue;
-      }
-      if (
-        line.startsWith("index ") ||
-        line.startsWith("similarity index ") ||
-        line.startsWith("old mode ") ||
-        line.startsWith("new mode ") ||
-        line.startsWith("Binary files ") ||
-        line.startsWith("GIT binary patch")
-      ) {
-        continue;
-      }
-      if (line.startsWith("--- ")) {
-        if (line === "--- /dev/null") {
-          pendingIsNew = true;
-          pendingOldPath = undefined;
-        } else if (line.startsWith("--- a/")) {
-          pendingOldPath = stripDiffPrefix(line.slice(4));
-        } else {
-          pendingOldPath = stripDiffPrefix(line.slice(4));
-        }
-        continue;
-      }
-      if (line.startsWith("+++ ")) {
-        let newPath: string | undefined;
-        if (line === "+++ /dev/null") {
-          pendingIsDeleted = true;
-          newPath = pendingNewPath ?? pendingOldPath;
-        } else if (line.startsWith("+++ b/")) {
-          newPath = stripDiffPrefix(line.slice(4));
-        } else {
-          newPath = stripDiffPrefix(line.slice(4));
-        }
-        const finalPath =
-          newPath ?? pendingRenameTo ?? pendingNewPath ?? pendingOldPath;
-        if (finalPath) {
-          const oldPath =
-            pendingRenameFrom ?? pendingOldPath ?? pendingOldPath ?? undefined;
-          let status: DiffFileEntry["status"] = "modified";
-          if (pendingIsNew) status = "added";
-          else if (pendingIsDeleted) status = "deleted";
-          else if (
-            pendingRenameFrom !== undefined ||
-            pendingRenameTo !== undefined ||
-            (oldPath !== undefined &&
-              normalizePath(oldPath) !== normalizePath(finalPath))
-          ) {
-            status = "renamed";
-          }
-          beginFile(
-            finalPath,
-            status === "added" || status === "deleted" ? undefined : oldPath,
-            status,
-          );
-        }
-        resetPending();
-        continue;
-      }
+      // Empty or unrecognized lines inside a hunk are ignored. In particular
+      // the trailing newline of the diff produces one empty element.
       continue;
     }
 
-    // Inside a hunk.
-    if (line.startsWith("\\")) continue;
-    if (line.startsWith("+")) {
-      if (!currentPath || !files[currentPath]) continue;
-      const entry = files[currentPath]!;
-      const content = line.slice(1);
-      entry.added.push(newLine);
-      entry.newLines[String(newLine)] = content;
-      changes
-        .get(currentChangeKey ?? currentPath)
-        ?.push({ op: "+", content: content.trimEnd() });
-      newLine++;
+    // File metadata and headers only appear outside hunks.
+    if (line.startsWith("new file mode")) {
+      pending.isNew = true;
       continue;
     }
-    if (line.startsWith("-")) {
-      if (!currentPath || !files[currentPath]) continue;
-      const entry = files[currentPath]!;
-      const content = line.slice(1);
-      entry.removed.push(oldLine);
-      changes
-        .get(currentChangeKey ?? currentPath)
-        ?.push({ op: "-", content: content.trimEnd() });
-      oldLine++;
+    if (line.startsWith("deleted file mode")) {
+      pending.isDeleted = true;
       continue;
     }
-    if (line.startsWith(" ")) {
-      if (!currentPath || !files[currentPath]) continue;
-      const entry = files[currentPath]!;
-      entry.newLines[String(newLine)] = line.slice(1);
-      newLine++;
-      oldLine++;
+    if (line.startsWith("rename from ")) {
+      pending.renameFrom = normalizePath(
+        unquotePath(line.slice("rename from ".length)),
+      );
       continue;
     }
-    // Empty / unrecognized lines inside a hunk are ignored. In particular the
-    // trailing newline of the diff produces one empty element.
+    if (line.startsWith("rename to ")) {
+      pending.renameTo = normalizePath(
+        unquotePath(line.slice("rename to ".length)),
+      );
+      continue;
+    }
+    if (line.startsWith("Binary files ")) {
+      pending.binary = true;
+      continue;
+    }
+    if (line.startsWith("GIT binary patch")) {
+      pending.binary = true;
+      inBinaryPatch = true;
+      continue;
+    }
+    if (
+      line.startsWith("index ") ||
+      line.startsWith("similarity index ") ||
+      line.startsWith("dissimilarity index ") ||
+      line.startsWith("old mode ") ||
+      line.startsWith("new mode ")
+    ) {
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      if (line.trimEnd() === "--- /dev/null") {
+        pending.isNew = true;
+        pending.oldPath = undefined;
+      } else {
+        pending.oldPath = parseHeaderPath(line.slice(4));
+      }
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const isNull = line.trimEnd() === "+++ /dev/null";
+      if (isNull) {
+        pending.isDeleted = true;
+        pending.newPath = undefined;
+      } else {
+        pending.newPath = parseHeaderPath(line.slice(4));
+      }
+      flushPending();
+      pending = emptyPending();
+      continue;
+    }
   }
 
-  // If a `diff --git` section only had binary/rename headers (no ---/+++),
-  // still record it when a path is known.
-  if (hasDiffGit && Object.keys(files).length === 0 && pendingNewPath) {
-    const status: DiffFileEntry["status"] = pendingIsNew
-      ? "added"
-      : pendingIsDeleted
-        ? "deleted"
-        : pendingRenameFrom
-          ? "renamed"
-          : "modified";
-    beginFile(pendingNewPath, pendingRenameFrom ?? pendingOldPath, status);
-  }
+  flushPending();
 
   const canonical = [...changes.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -300,7 +400,15 @@ export function isRemovedLeftLine(
   file: string,
   line: number,
 ): boolean {
-  return fileEntry(index, file)?.removed.includes(line) ?? false;
+  const direct = fileEntry(index, file);
+  if (direct) return direct.removed.includes(line);
+  const key = normalizePath(file);
+  return Object.values(index.files).some(
+    (entry) =>
+      entry.oldPath !== undefined &&
+      normalizePath(entry.oldPath) === key &&
+      entry.removed.includes(line),
+  );
 }
 
 export function hunkContainingLine(
@@ -320,14 +428,22 @@ export function hunkContainingLine(
   );
 }
 
+export function allowedRightLines(index: DiffIndex): Map<string, number[]> {
+  const result = new Map<string, number[]>();
+  for (const [file, entry] of Object.entries(index.files)) {
+    const lines = [...new Set(entry.added)].sort((a, b) => a - b);
+    if (lines.length > 0) result.set(file, lines);
+  }
+  return result;
+}
+
 export function allowedRightRanges(
   index: DiffIndex,
 ): Map<string, Array<[number, number]>> {
   const result = new Map<string, Array<[number, number]>>();
-  for (const [file, entry] of Object.entries(index.files)) {
-    const sorted = [...new Set(entry.added)].sort((a, b) => a - b);
+  for (const [file, lines] of allowedRightLines(index)) {
     const ranges: Array<[number, number]> = [];
-    for (const line of sorted) {
+    for (const line of lines) {
       const last = ranges.at(-1);
       if (last && line === last[1] + 1) {
         last[1] = line;
@@ -335,7 +451,7 @@ export function allowedRightRanges(
         ranges.push([line, line]);
       }
     }
-    if (ranges.length > 0) result.set(file, ranges);
+    result.set(file, ranges);
   }
   return result;
 }

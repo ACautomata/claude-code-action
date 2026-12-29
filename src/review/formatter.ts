@@ -1,3 +1,4 @@
+import { normalizePath } from "./fingerprint";
 import {
   encodeLedgerMarker,
   MAX_LEDGER_MARKER_CHARS,
@@ -106,12 +107,74 @@ function blobLink(
   return `${serverUrl}/${owner}/${repo}/blob/${headSha}/${encodedPath}#L${line}`;
 }
 
+export const MAX_INLINE_INSTANCES = 20;
+
+/**
+ * Normalize, deduplicate and cap the instances listed under an inline comment.
+ * The primary anchor and locations already tracked as separate ledger findings
+ * are omitted so the same problem is not presented twice.
+ */
+export function instancesForInlineComment(
+  primary: { file: string; lineStart: number; lineEnd?: number },
+  instances: InstanceRef[],
+  existingLocations: InstanceRef[] = [],
+): InstanceRef[] {
+  const primaryFile = normalizePath(primary.file);
+  const existingKeys = new Set(
+    existingLocations.map(
+      (location) => `${normalizePath(location.file)}\0${location.lineStart}`,
+    ),
+  );
+  const seen = new Set<string>();
+  const result: InstanceRef[] = [];
+  for (const raw of instances) {
+    const file = normalizePath(raw.file);
+    const lineStart = raw.lineStart;
+    const lineEnd = Math.max(lineStart, raw.lineEnd ?? lineStart);
+    if (file === primaryFile && lineStart === primary.lineStart) {
+      continue;
+    }
+    const key = `${file}\0${lineStart}`;
+    if (seen.has(key)) continue;
+    if (existingKeys.has(`${file}\0${lineStart}`)) continue;
+    seen.add(key);
+    result.push({ file, lineStart, lineEnd });
+    if (result.length >= MAX_INLINE_INSTANCES) break;
+  }
+  return result;
+}
+
+export interface InstanceLinkOptions {
+  headSha: string;
+  owner: string;
+  repo: string;
+  serverUrl?: string;
+  existingLocations?: InstanceRef[];
+}
+
+export function formatInstanceLinks(
+  primary: { file: string; lineStart: number; lineEnd?: number },
+  instances: InstanceRef[],
+  opts: InstanceLinkOptions,
+): string[] {
+  const serverUrl = opts.serverUrl ?? "https://github.com";
+  return instancesForInlineComment(
+    primary,
+    instances,
+    opts.existingLocations,
+  ).map(
+    (instance) =>
+      `- [${instance.file}:${instance.lineStart}](${blobLink(serverUrl, opts.owner, opts.repo, opts.headSha, instance.file, instance.lineStart)})`,
+  );
+}
+
 export interface FormatInlineCommentOptions {
   headSha: string;
   owner: string;
   repo: string;
   instances: InstanceRef[];
   existingFingerprints: Set<string>;
+  existingLocations?: InstanceRef[];
   serverUrl?: string;
 }
 
@@ -143,22 +206,17 @@ export function formatInlineComment(
     lines.push(finding.suggestionPatch);
     lines.push("```");
   }
-  const otherInstances = opts.instances.filter(
-    (instance) =>
-      !(
-        instance.file === finding.file &&
-        instance.lineStart === finding.lineStart &&
-        instance.lineEnd === finding.lineEnd
-      ),
-  );
-  if (otherInstances.length > 0) {
+  const instanceLinks = formatInstanceLinks(finding, opts.instances, {
+    headSha: opts.headSha,
+    owner: opts.owner,
+    repo: opts.repo,
+    serverUrl,
+    existingLocations: opts.existingLocations,
+  });
+  if (instanceLinks.length > 0) {
     lines.push("");
     lines.push("**Also found at:**");
-    for (const instance of otherInstances) {
-      lines.push(
-        `- [${instance.file}:${instance.lineStart}](${blobLink(serverUrl, opts.owner, opts.repo, opts.headSha, instance.file, instance.lineStart)})`,
-      );
-    }
+    lines.push(...instanceLinks);
   }
   return lines.join("\n");
 }
@@ -333,14 +391,53 @@ export function formatStickyComment(input: FormatStickyCommentInput): string {
     lines.push("");
   }
 
-  if (input.suppressed.repeats > 0 || input.suppressed.outOfDelta > 0) {
+  const outOfDeltaFindings = input.ledger.findings
+    .filter(
+      (finding) =>
+        finding.status === "deferred" &&
+        finding.deferred_reason === "out_of_delta",
+    )
+    .sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        (a.line_start ?? 1) - (b.line_start ?? 1) ||
+        a.fingerprint.localeCompare(b.fingerprint),
+    );
+  const outOfDeltaCount = Math.max(
+    input.suppressed.outOfDelta,
+    outOfDeltaFindings.length,
+  );
+  if (
+    input.suppressed.repeats > 0 ||
+    outOfDeltaCount > 0 ||
+    outOfDeltaFindings.length > 0
+  ) {
     lines.push("### Suppressed");
     lines.push(
-      `- ${input.suppressed.repeats} repeat finding(s) already tracked or outside the delta.`,
+      `- ${input.suppressed.repeats} repeat finding(s) already tracked and not posted again.`,
     );
     lines.push(
-      `- ${input.suppressed.outOfDelta} finding(s) outside the scope of this re-review were not posted.`,
+      `- ${outOfDeltaCount} finding(s) outside the scope of this re-review and not posted.`,
     );
+    if (outOfDeltaFindings.length > 0) {
+      lines.push("");
+      lines.push("<details>");
+      lines.push(
+        `<summary>Out-of-delta findings not posted (${outOfDeltaFindings.length})</summary>`,
+      );
+      lines.push("");
+      for (const finding of outOfDeltaFindings.slice(0, 20)) {
+        const location = `${finding.file}:${finding.line_start ?? 1}`;
+        lines.push(
+          `- \`${escapeHtml(location)}\` (${finding.category}) — ${sanitizeContent(truncateLine(finding.summary ?? "", 200))}`,
+        );
+      }
+      if (outOfDeltaFindings.length > 20) {
+        lines.push(`- …and ${outOfDeltaFindings.length - 20} more`);
+      }
+      lines.push("");
+      lines.push("</details>");
+    }
     lines.push("");
   }
 

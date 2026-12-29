@@ -1,18 +1,16 @@
-import { evaluateAnchorGate } from "./anchor-gate";
+import { aggregateSameClassInstancesStage } from "./aggregate";
+import {
+  evaluateAnchorGate,
+  isAnchorInDiff,
+  isEnablingDiffLineValid,
+} from "./anchor-gate";
 import {
   applyClosedSetVerificationsStage,
   applyOscillationDetectionStage,
   closedSetThreadActions,
   syncThreadStateStage,
 } from "./closed-set";
-import {
-  allowedRightRanges,
-  hunkContainingLine,
-  isAddedRightLine,
-  isLineInHunks,
-  isRemovedLeftLine,
-  mergeInstanceLists,
-} from "./diff";
+import { hunkContainingLine, isLineInHunks } from "./diff";
 import {
   anchorHash as hashAnchor,
   computeFingerprint,
@@ -128,9 +126,10 @@ function isInDiff(
   }
   const enabling = raw.enabling_diff_line;
   if (enabling) {
-    return enabling.side === "RIGHT"
-      ? isAddedRightLine(diff, enabling.file, enabling.line)
-      : isRemovedLeftLine(diff, enabling.file, enabling.line);
+    return isEnablingDiffLineValid(
+      { file: enabling.file, side: enabling.side, line: enabling.line },
+      diff,
+    );
   }
   return false;
 }
@@ -379,30 +378,6 @@ export function applyClosedSetVerifications(work: ReduceWork): ReduceWork {
   return applyClosedSetVerificationsStage(work);
 }
 
-function anchorInFixDiff(finding: Finding, fixDiff: DiffIndex | null): boolean {
-  if (!fixDiff) return false;
-  const enabling = finding.enablingDiffLine;
-  if (enabling) {
-    if (
-      enabling.side === "RIGHT" &&
-      isAddedRightLine(fixDiff, enabling.file, enabling.line)
-    ) {
-      return true;
-    }
-    if (
-      enabling.side === "LEFT" &&
-      isRemovedLeftLine(fixDiff, enabling.file, enabling.line)
-    ) {
-      return true;
-    }
-  }
-  const ranges =
-    allowedRightRanges(fixDiff).get(normalizePath(finding.file)) ?? [];
-  return ranges.some(
-    ([start, end]) => finding.lineStart <= end && finding.lineEnd >= start,
-  );
-}
-
 function findExistingForFileCategory(
   ledger: Ledger,
   finding: Finding,
@@ -457,7 +432,7 @@ export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
     if (existing) {
       const anchorChanged = (existing.anchor_hash ?? "") !== finding.anchorHash;
       const inDelta =
-        work.round > 1 && anchorInFixDiff(finding, work.input.fixDiff);
+        work.round > 1 && isAnchorInDiff(finding, work.input.fixDiff);
       if (existing.status === "open") {
         if (anchorChanged && inDelta) {
           existing.anchor_hash = finding.anchorHash;
@@ -549,15 +524,23 @@ export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
   return work;
 }
 
-/** Stage 5 (Ticket 3 fills the full gate): defer findings outside the delta. */
+/** Stage 5 (Ticket 3): defer findings outside the delta. */
 export function applyAnchorGate(work: ReduceWork): ReduceWork {
+  const existingFingerprints = new Set(
+    work.ledger.findings
+      .filter((entry) => entry.first_seen_round < work.round)
+      .map((entry) => entry.fingerprint),
+  );
   const kept: Finding[] = [];
   for (const finding of work.newFindings) {
     const ledgerFinding = work.ledger.findings.find(
       (entry) => entry.fingerprint === finding.fingerprint,
     );
     if (!ledgerFinding || ledgerFinding.status !== "open") continue;
-    const result = evaluateAnchorGate(finding, work.input.fixDiff, work.round);
+    const result = evaluateAnchorGate(finding, work.input.fixDiff, work.round, {
+      existingFingerprints,
+      fullReview: work.mode === "full",
+    });
     if (result.allowed) {
       kept.push(finding);
     } else {
@@ -573,7 +556,7 @@ export function applyAnchorGate(work: ReduceWork): ReduceWork {
 
 /** Stage 6 (Ticket 3): aggregate same root-cause class findings. */
 export function aggregateSameClassInstances(work: ReduceWork): ReduceWork {
-  return work;
+  return aggregateSameClassInstancesStage(work);
 }
 
 /**
@@ -712,19 +695,12 @@ function inlineAnchorFor(
     return { path: finding.file, line: finding.lineStart, side: "RIGHT" };
   }
   const enabling = finding.enablingDiffLine;
-  if (enabling) {
-    if (
-      enabling.side === "RIGHT" &&
-      isAddedRightLine(diff, enabling.file, enabling.line)
-    ) {
-      return { path: enabling.file, line: enabling.line, side: "RIGHT" };
-    }
-    if (
-      enabling.side === "LEFT" &&
-      isRemovedLeftLine(diff, enabling.file, enabling.line)
-    ) {
-      return { path: enabling.file, line: enabling.line, side: "LEFT" };
-    }
+  if (enabling && isEnablingDiffLineValid(enabling, diff)) {
+    return {
+      path: normalizePath(enabling.file),
+      line: enabling.line,
+      side: enabling.side,
+    };
   }
   return null;
 }
@@ -773,14 +749,28 @@ export function planActions(work: ReduceWork): ReduceWork {
       if (!ledgerFinding || ledgerFinding.status !== "open") continue;
       const anchor = inlineAnchorFor(finding, diff);
       if (!anchor) continue;
+      const existingLocations: InstanceRef[] = ledger.findings
+        .filter(
+          (entry) =>
+            entry.fingerprint !== finding.fingerprint &&
+            (entry.first_seen_round < work.round ||
+              entry.thread_id !== undefined) &&
+            entry.line_start !== undefined,
+        )
+        .map((entry) => ({
+          file: entry.file,
+          lineStart: entry.line_start!,
+          lineEnd: entry.line_end ?? entry.line_start!,
+        }));
       const body = formatInlineComment(finding, {
         headSha: pr.headSha,
         owner: pr.owner,
         repo: pr.repo,
-        instances: mergeInstanceLists(finding.allInstances),
+        instances: finding.allInstances,
         existingFingerprints: new Set(
           ledger.findings.map((entry) => entry.fingerprint),
         ),
+        existingLocations,
       });
       const comment: {
         path: string;
