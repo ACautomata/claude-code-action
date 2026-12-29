@@ -13,9 +13,12 @@ jobs:
     permissions:
       contents: read
       issues: write
-      # Required to mint the OIDC token that is exchanged for a Claude API
-      # access token (Workload Identity Federation).
-      id-token: write
+    env:
+      # Anthropic-compatible endpoint (Zhipu GLM maps claude-* model names server-side)
+      ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
+      API_TIMEOUT_MS: "3000000"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 
     steps:
       - name: Checkout repository
@@ -29,12 +32,8 @@ jobs:
           CLAUDE_CODE_SCRIPT_CAPS: '{"edit-issue-labels.sh":2}'
         with:
           prompt: "/label-issue REPO: ${{ github.repository }} ISSUE_NUMBER: ${{ github.event.issue.number }}"
-          # Authenticate to the Claude API via Workload Identity Federation
-          # (the workflow's OIDC token is exchanged for a short-lived access
-          # token) instead of a static API key. See docs/setup.md.
-          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          # Authenticate with the repository's static API key instead of workload identity federation
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           # --permission-mode auto: a tool call that needs permission and is outside the allowed-tools list in
           # .claude/commands/label-issue.md runs only if Claude Code's safety review passes it. Tools in
           # --disallowedTools never run. --model is set because Claude Code's default model changes between releases.
