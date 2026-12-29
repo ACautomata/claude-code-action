@@ -52,6 +52,73 @@ export interface ReviewConfigInput {
   allowedBots?: string;
 }
 
+type Env = Record<string, string | undefined>;
+
+export interface PreparedEnv {
+  configInput: ReviewConfigInput;
+  allowForkPrs: boolean;
+  baseBranch?: string;
+  userClaudeArgs?: string;
+  botName?: string;
+  stateDir: string;
+}
+
+export function stateDirFromEnv(env: Env): string {
+  const configured = env.REVIEW_STATE_DIR?.trim();
+  if (configured) return configured.replace(/\/+$/, "");
+  const runnerTemp = env.RUNNER_TEMP?.trim() || "/tmp";
+  return `${runnerTemp.replace(/\/+$/, "")}/claude-review`;
+}
+
+/** Typed view of the prepare-step environment. */
+export function parsePrepareEnv(env: Env): PreparedEnv {
+  const baseBranch = env.BASE_BRANCH?.trim();
+  const botName = env.BOT_NAME?.trim();
+  return {
+    configInput: {
+      mode: env.REVIEW_MODE,
+      maxRounds: env.REVIEW_MAX_ROUNDS,
+      maxNits: env.REVIEW_MAX_NITS,
+      postInline: env.REVIEW_POST_INLINE,
+      subscriptionLabel: env.REVIEW_SUBSCRIPTION_LABEL,
+      maxTurns: env.REVIEW_MAX_TURNS,
+      maxBudgetUsd: env.REVIEW_MAX_BUDGET_USD,
+      triggerPhrase: env.TRIGGER_PHRASE,
+      allowedBots: env.ALLOWED_BOTS,
+    },
+    allowForkPrs: env.ALLOW_FORK_PRS === "true",
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(env.USER_CLAUDE_ARGS !== undefined
+      ? { userClaudeArgs: env.USER_CLAUDE_ARGS }
+      : {}),
+    ...(botName ? { botName } : {}),
+    stateDir: stateDirFromEnv(env),
+  };
+}
+
+export interface PublishEnv {
+  mode: Mode;
+  structuredOutput?: string;
+  runConclusion?: string;
+  stateDir: string;
+}
+
+/** Typed view of the publish-step environment. */
+export function parsePublishEnv(env: Env): PublishEnv {
+  const rawMode = env.REVIEW_MODE?.trim().toLowerCase();
+  const mode: Mode = rawMode === "enforce" ? "enforce" : "observe";
+  return {
+    mode,
+    ...(env.STRUCTURED_OUTPUT !== undefined
+      ? { structuredOutput: env.STRUCTURED_OUTPUT }
+      : {}),
+    ...(env.REVIEW_RUN_CONCLUSION !== undefined
+      ? { runConclusion: env.REVIEW_RUN_CONCLUSION }
+      : {}),
+    stateDir: stateDirFromEnv(env),
+  };
+}
+
 export interface ReviewConfigParseSuccess {
   ok: true;
   config: ReviewConfig;

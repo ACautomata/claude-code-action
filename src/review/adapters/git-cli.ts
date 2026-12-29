@@ -73,24 +73,4 @@ export class GitCliAdapter implements GitPort {
       "--",
     ]);
   }
-
-  async fetchAndResolve(
-    remoteRef: string,
-    localRef: string,
-  ): Promise<string | null> {
-    try {
-      await this.run([
-        "fetch",
-        "origin",
-        remoteRef,
-        "--no-tags",
-        "--no-recurse-submodules",
-      ]);
-    } catch {
-      return null;
-    }
-    return (
-      (await this.revParse(localRef)) ?? (await this.revParse("FETCH_HEAD"))
-    );
-  }
 }

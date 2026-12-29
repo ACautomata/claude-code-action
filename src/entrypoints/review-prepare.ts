@@ -3,19 +3,14 @@ import { readFile } from "node:fs/promises";
 import { OctokitGitHubAdapter } from "../review/adapters/octokit-github";
 import { GitCliAdapter } from "../review/adapters/git-cli";
 import { StateFileStore } from "../review/adapters/state-file";
+import { parsePrepareEnv, parsePublishEnv } from "../review/config";
+import { asRecord, asString, asStringOrUndefined } from "../review/json";
 import type { ReviewEventInput } from "../review/prepare-review";
 import { runPrepareReview } from "../review/prepare-review";
-import { stateDirFromEnv } from "../review/state";
-
-type AnyRecord = Record<string, any>;
-
-function asRecord(value: unknown): AnyRecord {
-  return value && typeof value === "object" ? (value as AnyRecord) : {};
-}
 
 async function readEvent(): Promise<ReviewEventInput> {
   const name = process.env.GITHUB_EVENT_NAME || "";
-  let payload: AnyRecord = {};
+  let payload = asRecord({});
   const eventPath = process.env.GITHUB_EVENT_PATH;
   if (eventPath) {
     try {
@@ -24,14 +19,11 @@ async function readEvent(): Promise<ReviewEventInput> {
       core.warning(`Could not parse GitHub event payload: ${String(error)}`);
     }
   }
+  const senderLogin = asStringOrUndefined(asRecord(payload.sender).login);
   return {
     name,
-    action: typeof payload.action === "string" ? payload.action : undefined,
-    actor:
-      process.env.GITHUB_ACTOR ||
-      (typeof asRecord(payload.sender).login === "string"
-        ? String(asRecord(payload.sender).login)
-        : undefined),
+    action: asStringOrUndefined(payload.action),
+    actor: process.env.GITHUB_ACTOR || senderLogin || undefined,
     repository: process.env.GITHUB_REPOSITORY,
     payload,
   };
@@ -49,9 +41,12 @@ function repoCoordinates(event: ReviewEventInput): {
     process.env.GITHUB_REPOSITORY ??
     ""
   ).split("/");
-  const owner = String(repository.owner?.login ?? fromEnv[0] ?? "");
-  const repo = String(repository.name ?? fromEnv[1] ?? "");
-  const pullNumber = payload.pull_request?.number ?? payload.issue?.number ?? 0;
+  const owner = asString(asRecord(repository.owner).login) || fromEnv[0] || "";
+  const repo = asString(repository.name) || fromEnv[1] || "";
+  const pullNumber =
+    asRecord(payload.pull_request).number ??
+    asRecord(payload.issue).number ??
+    0;
   return {
     owner,
     repo,
@@ -71,7 +66,7 @@ async function main(): Promise<void> {
     pullNumber,
   });
   const git = new GitCliAdapter();
-  const store = new StateFileStore(stateDirFromEnv(env));
+  const store = new StateFileStore(parsePrepareEnv(env).stateDir);
 
   try {
     const result = await runPrepareReview({
@@ -97,10 +92,7 @@ async function main(): Promise<void> {
     core.setOutput("should_run", "false");
     core.setOutput("prompt", "");
     core.setOutput("claude_args", "");
-    core.setOutput(
-      "review_mode",
-      env.REVIEW_MODE === "enforce" ? "enforce" : "observe",
-    );
+    core.setOutput("review_mode", parsePublishEnv(env).mode);
   }
 }
 

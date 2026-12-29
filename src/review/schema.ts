@@ -1,21 +1,15 @@
 import { z } from "zod";
+import { CATEGORIES, SEVERITIES, SIDES } from "./types";
 
-export const CATEGORIES = [
-  "correctness",
-  "security",
-  "data-loss",
-  "error-handling",
-  "concurrency",
-  "type-safety",
-  "rule-violation",
-  "api-compat",
-  "performance",
-  "maintainability",
-  "style",
-  "other",
-] as const;
+export { CATEGORIES, SEVERITIES } from "./types";
 
-export const SEVERITIES = ["Important", "Nit", "Pre-existing"] as const;
+export const InstanceRefSchema = z
+  .object({
+    file: z.string().min(1).max(1024),
+    lineStart: z.number().int().min(1),
+    lineEnd: z.number().int().min(1),
+  })
+  .strict();
 
 /** Flat draft-07 JSON Schema passed to Claude through `--json-schema`. */
 export const STRUCTURED_OUTPUT_JSON_SCHEMA = {
@@ -71,7 +65,7 @@ export const STRUCTURED_OUTPUT_JSON_SCHEMA = {
             properties: {
               file: { type: "string" },
               line: { type: "integer", minimum: 1 },
-              side: { type: "string", enum: ["RIGHT", "LEFT"] },
+              side: { type: "string", enum: [...SIDES] },
             },
           },
           in_diff: { type: "boolean" },
@@ -146,7 +140,7 @@ export const StructuredOutputSchema = z
               .object({
                 file: z.string(),
                 line: z.number().int().min(1),
-                side: z.enum(["RIGHT", "LEFT"]),
+                side: z.enum(SIDES),
               })
               .strict()
               .optional(),

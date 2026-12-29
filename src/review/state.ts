@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { LedgerSchema } from "./ledger";
+import { MODES, SKIP_REASONS, TRIGGER_KINDS } from "./types";
 
 export const ReviewCommandSchema = z
   .object({ kind: z.enum(["review", "always", "stop"]) })
@@ -7,7 +8,7 @@ export const ReviewCommandSchema = z
 
 export const ReviewConfigSchema = z
   .object({
-    mode: z.enum(["observe", "enforce"]),
+    mode: z.enum(MODES),
     maxRounds: z.number().int().min(1),
     maxNits: z.number().int().min(0),
     postInline: z.boolean(),
@@ -20,34 +21,9 @@ export const ReviewConfigSchema = z
   })
   .strict();
 
-export const SkipReasonSchema = z.enum([
-  "unsupported-event",
-  "not-pr",
-  "not-command",
-  "draft",
-  "same-head",
-  "no-change",
-  "unsubscribed",
-  "converged",
-  "escalated",
-  "bot-actor",
-  "permission-denied",
-  "command-stop",
-  "fork-refused",
-  "config-error",
-  "no-head",
-  "error",
-]);
+export const SkipReasonSchema = z.enum(SKIP_REASONS);
 
-export const TriggerKindSchema = z.enum([
-  "opened",
-  "ready_for_review",
-  "synchronize",
-  "command_review",
-  "command_always",
-  "command_stop",
-  "none",
-]);
+export const TriggerKindSchema = z.enum(TRIGGER_KINDS);
 
 export const GateDecisionSchema = z
   .object({
@@ -62,7 +38,7 @@ export const GateDecisionSchema = z
     removeSubscriptionLabel: z.boolean(),
     resetBudget: z.boolean(),
     escalationOnly: z.boolean().optional(),
-    reviewMode: z.enum(["observe", "enforce"]),
+    reviewMode: z.enum(MODES),
     headSha: z.string(),
     baseRef: z.string(),
     rulesBranch: z.string(),
@@ -109,14 +85,6 @@ export const EffectiveRulesSchema = z
     relaxationsApplied: z.boolean(),
     rejectedRelaxations: z.array(z.string()),
     promptBlock: z.string(),
-  })
-  .strict();
-
-export const InstanceRefSchema = z
-  .object({
-    file: z.string(),
-    lineStart: z.number().int().min(1),
-    lineEnd: z.number().int().min(1),
   })
   .strict();
 
@@ -192,6 +160,9 @@ export const ReviewStateSchema = z
     threadsBefore: z.array(ReviewThreadSnapshotSchema),
     fullDiffIndex: DiffIndexSchema.nullable(),
     fixDiffIndex: DiffIndexSchema.nullable(),
+    /** Identity of the token used by prepare, reused by publish when present. */
+    viewerLogin: z.string().nullable().optional(),
+    botName: z.string().nullable().optional(),
   })
   .strict();
 
@@ -199,13 +170,4 @@ export type ReviewState = z.infer<typeof ReviewStateSchema>;
 
 export function statePath(dir: string): string {
   return `${dir.replace(/\/+$/, "")}/state.json`;
-}
-
-export function stateDirFromEnv(
-  env: Record<string, string | undefined>,
-): string {
-  const configured = env.REVIEW_STATE_DIR?.trim();
-  if (configured) return configured.replace(/\/+$/, "");
-  const runnerTemp = env.RUNNER_TEMP?.trim() || "/tmp";
-  return `${runnerTemp.replace(/\/+$/, "")}/claude-review`;
 }

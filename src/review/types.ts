@@ -1,26 +1,81 @@
-export type Mode = "observe" | "enforce";
-export type Severity = "Important" | "Nit" | "Pre-existing";
-export type Verdict = "pass" | "fail" | "skipped" | "escalated" | "error";
-export type ReviewStatus =
-  | "active"
-  | "converged"
-  | "escalated"
-  | "unsubscribed";
-export type FindingStatus = "open" | "fixed" | "dismissed" | "deferred";
-export type Category =
-  | "correctness"
-  | "security"
-  | "data-loss"
-  | "error-handling"
-  | "concurrency"
-  | "type-safety"
-  | "rule-violation"
-  | "api-compat"
-  | "performance"
-  | "maintainability"
-  | "style"
-  | "other";
-export type Side = "RIGHT" | "LEFT";
+export const MODES = ["observe", "enforce"] as const;
+export type Mode = (typeof MODES)[number];
+
+export const SEVERITIES = ["Important", "Nit", "Pre-existing"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+export const VERDICTS = [
+  "pass",
+  "fail",
+  "skipped",
+  "escalated",
+  "error",
+] as const;
+export type Verdict = (typeof VERDICTS)[number];
+
+export const REVIEW_STATUSES = [
+  "active",
+  "converged",
+  "escalated",
+  "unsubscribed",
+] as const;
+export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
+
+export const FINDING_STATUSES = [
+  "open",
+  "fixed",
+  "dismissed",
+  "deferred",
+] as const;
+export type FindingStatus = (typeof FINDING_STATUSES)[number];
+
+export const CATEGORIES = [
+  "correctness",
+  "security",
+  "data-loss",
+  "error-handling",
+  "concurrency",
+  "type-safety",
+  "rule-violation",
+  "api-compat",
+  "performance",
+  "maintainability",
+  "style",
+  "other",
+] as const;
+export type Category = (typeof CATEGORIES)[number];
+
+export const SIDES = ["RIGHT", "LEFT"] as const;
+export type Side = (typeof SIDES)[number];
+
+export const TRIGGER_KINDS = [
+  "opened",
+  "ready_for_review",
+  "synchronize",
+  "command_review",
+  "command_always",
+  "command_stop",
+  "none",
+] as const;
+
+export const SKIP_REASONS = [
+  "unsupported-event",
+  "not-pr",
+  "not-command",
+  "draft",
+  "same-head",
+  "no-change",
+  "unsubscribed",
+  "converged",
+  "escalated",
+  "bot-actor",
+  "permission-denied",
+  "command-stop",
+  "fork-refused",
+  "config-error",
+  "no-head",
+  "error",
+] as const;
 
 export interface InstanceRef {
   file: string;
@@ -88,6 +143,16 @@ export interface Ledger {
     suppressed_repeats: number;
     out_of_delta_suppressed: number;
   };
+  /** Cumulative count of findings that transitioned to fixed. */
+  fixed_total: number;
+  /** Cumulative count of findings that transitioned to dismissed. */
+  dismissed_total: number;
+  /** True once the initial round 1 review has completed. Never overwritten. */
+  first_round_completed: boolean;
+  /** Whether the initial round 1 ended with zero open Important findings. */
+  first_round_passed: boolean | null;
+  /** Open Important count at the end of the initial round 1. */
+  first_round_open_important: number | null;
   reason?: string;
   updated_at?: string;
 }
@@ -114,14 +179,7 @@ export interface PrContext {
   eventAction?: string;
 }
 
-export type TriggerKind =
-  | "opened"
-  | "ready_for_review"
-  | "synchronize"
-  | "command_review"
-  | "command_always"
-  | "command_stop"
-  | "none";
+export type TriggerKind = (typeof TRIGGER_KINDS)[number];
 
 export interface ReviewCommand {
   kind: "review" | "always" | "stop";
@@ -167,23 +225,7 @@ export interface ReviewOutcome {
   verifications: Verification[];
 }
 
-export type SkipReason =
-  | "unsupported-event"
-  | "not-pr"
-  | "not-command"
-  | "draft"
-  | "same-head"
-  | "no-change"
-  | "unsubscribed"
-  | "converged"
-  | "escalated"
-  | "bot-actor"
-  | "permission-denied"
-  | "command-stop"
-  | "fork-refused"
-  | "config-error"
-  | "no-head"
-  | "error";
+export type SkipReason = (typeof SKIP_REASONS)[number];
 
 export interface GateDecision {
   shouldRun: boolean;

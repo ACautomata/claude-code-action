@@ -1,16 +1,26 @@
-import { formatEscalationSection } from "./escalation-format";
+import {
+  buildEscalationSummary,
+  formatEscalationSection,
+} from "./escalation-format";
 import { normalizePath } from "./fingerprint";
+import { isOwnAuthor } from "./identity";
 import {
   encodeLedgerMarker,
   MAX_LEDGER_MARKER_CHARS,
+  openImportantCount,
+  sortByLedgerLocation,
+  sortOpenImportantFindings,
   trimLedgerForStorage,
 } from "./ledger";
+import { formatMetricsLine } from "./metrics";
 import type {
   Category,
+  Disposition,
   EscalationSummary,
   Finding,
   InstanceRef,
   Ledger,
+  LedgerFinding,
   SkipReason,
   Verdict,
 } from "./types";
@@ -20,24 +30,35 @@ export { formatEscalationSection } from "./escalation-format";
 export const STICKY_MARKER = "<!-- claude-review-summary:v1 -->";
 
 /**
- * A sticky summary must both start with our marker and come from a bot
- * identity. Ticket 5 tightens identity checks when the viewer login is
- * available; Ticket 1 treats known bot accounts as our comments.
+ * A sticky summary must start with our marker and be authored by the action's
+ * own identity. When the authenticated viewer login is known, only that login
+ * matches; otherwise the historical bot heuristic applies.
  */
-export function isStickyComment(comment: {
-  body: string;
-  authorLogin: string;
-  authorType?: string;
-}): boolean {
-  const botLike =
-    comment.authorType === "Bot" || comment.authorLogin.endsWith("[bot]");
-  return botLike && comment.body.startsWith(STICKY_MARKER);
+export function isStickyComment(
+  comment: {
+    body: string;
+    authorLogin: string;
+    authorType?: string;
+  },
+  viewerLogin?: string | null,
+  botName?: string | null,
+): boolean {
+  return (
+    comment.body.startsWith(STICKY_MARKER) &&
+    isOwnAuthor(comment, viewerLogin, botName)
+  );
 }
 
 export function findStickyComment<
   T extends { body: string; authorLogin: string; authorType?: string },
->(comments: T[]): T | undefined {
-  return comments.find((comment) => isStickyComment(comment));
+>(
+  comments: T[],
+  viewerLogin?: string | null,
+  botName?: string | null,
+): T | undefined {
+  return comments.find((comment) =>
+    isStickyComment(comment, viewerLogin, botName),
+  );
 }
 
 export function findingMarker(fingerprint: string): string {
@@ -313,6 +334,8 @@ export function formatStickyComment(input: FormatStickyCommentInput): string {
     `| Suppressed | ${input.suppressed.repeats + input.suppressed.outOfDelta} (repeats ${input.suppressed.repeats}, out-of-delta ${input.suppressed.outOfDelta}) |`,
   );
   lines.push("");
+  lines.push(formatMetricsLine(input.ledger));
+  lines.push("");
 
   if (input.shownImportant.length > 0) {
     lines.push("### Important findings");
@@ -352,18 +375,13 @@ export function formatStickyComment(input: FormatStickyCommentInput): string {
     lines.push("");
   }
 
-  const outOfDeltaFindings = input.ledger.findings
-    .filter(
+  const outOfDeltaFindings = sortByLedgerLocation(
+    input.ledger.findings.filter(
       (finding) =>
         finding.status === "deferred" &&
         finding.deferred_reason === "out_of_delta",
-    )
-    .sort(
-      (a, b) =>
-        a.file.localeCompare(b.file) ||
-        (a.line_start ?? 1) - (b.line_start ?? 1) ||
-        a.fingerprint.localeCompare(b.fingerprint),
-    );
+    ),
+  );
   const outOfDeltaCount = Math.max(
     input.suppressed.outOfDelta,
     outOfDeltaFindings.length,
@@ -435,4 +453,117 @@ export function formatStickyComment(input: FormatStickyCommentInput): string {
   }
 
   return lines.join("\n");
+}
+
+export function stickyImportantEntries(
+  findings: LedgerFinding[],
+): StickyImportantEntry[] {
+  return findings.map((finding) => ({
+    file: finding.file,
+    lineStart: finding.line_start ?? 1,
+    category: finding.category,
+    summary: finding.summary ?? "",
+    ...(finding.instances !== undefined
+      ? { instances: finding.instances }
+      : {}),
+  }));
+}
+
+export function formatEscalationStickyComment(
+  ledger: Ledger,
+  headSha: string,
+  maxRounds: number,
+): string {
+  return formatStickyComment({
+    ledger,
+    round: ledger.round,
+    verdict: "escalated",
+    shownImportant: stickyImportantEntries(sortOpenImportantFindings(ledger)),
+    nits: [],
+    preExistingCount: 0,
+    suppressed: {
+      repeats: ledger.totals.suppressed_repeats,
+      outOfDelta: ledger.totals.out_of_delta_suppressed,
+    },
+    escalation: buildEscalationSummary(ledger, maxRounds),
+    headSha,
+  });
+}
+
+export function formatErrorSummary(reason: string): string {
+  return `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${reason}\n\nNo review comments were posted.`;
+}
+
+export function formatHeadUnavailableSummary(): string {
+  return formatErrorSummary(
+    "Could not verify the pull request head before publishing.",
+  );
+}
+
+export function formatStaleHeadSummary(
+  fromHead: string,
+  toHead: string,
+): string {
+  return `## Claude Code Review\n\nReview expired: head moved from ${fromHead} to ${toHead}. No comments were posted. 评审已过期。`;
+}
+
+export function formatConcurrentLedgerSummary(): string {
+  return "## Claude Code Review\n\nReview expired: the sticky Review Ledger changed concurrently. No comments were posted. 评审已过期。";
+}
+
+export function formatSkipSummary(reason: string, ledger: Ledger): string {
+  return [
+    "## Claude Code Review",
+    "",
+    "**Verdict:** \`skipped\`",
+    "",
+    formatSkippedSummary(reason),
+    "",
+    `Round: ${ledger.round} · Open Important: ${openImportantCount(ledger)}`,
+    "",
+    formatMetricsLine(ledger),
+  ].join("\n");
+}
+
+export function formatReviewSummary(
+  disposition: Disposition,
+  ledger: Ledger,
+  maxRounds?: number,
+): string {
+  const lines = [
+    "## Claude Code Review",
+    "",
+    `**Verdict:** \`${disposition.verdict}\` · **Round:** ${disposition.round}`,
+    "",
+    `- Open Important: ${disposition.importantCount}`,
+    `- Nits shown: ${disposition.nitCount}`,
+    `- Suppressed: ${disposition.suppressedCount}`,
+    `- Head: \`${ledger.last_reviewed_head_sha ?? "unknown"}\``,
+    "",
+    formatMetricsLine(ledger),
+  ];
+  if (disposition.verdict === "escalated") {
+    lines.push(
+      "",
+      formatEscalationSection(
+        buildEscalationSummary(ledger, maxRounds ?? ledger.round),
+      ),
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatEscalationOnlySummary(
+  ledger: Ledger,
+  maxRounds: number,
+): string {
+  return [
+    "## Claude Code Review",
+    "",
+    `**Verdict:** \`escalated\` · **Round:** ${ledger.round}`,
+    "",
+    formatMetricsLine(ledger),
+    "",
+    formatEscalationSection(buildEscalationSummary(ledger, maxRounds)),
+  ].join("\n");
 }

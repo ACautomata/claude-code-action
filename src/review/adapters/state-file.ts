@@ -1,5 +1,4 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import type { StateStore } from "../ports";
 import { ReviewStateSchema, type ReviewState, statePath } from "../state";
 
@@ -56,10 +55,5 @@ export class StateFileStore implements StateStore {
   /** Exposed for diagnostics and tests. */
   get directory(): string {
     return this.dir;
-  }
-
-  /** Not used by the action, kept for parity with path helpers. */
-  static directoryOf(file: string): string {
-    return dirname(file);
   }
 }

@@ -24,8 +24,15 @@ import {
   formatStickyComment,
   STICKY_MARKER,
 } from "./formatter";
-import { trimLedgerForStorage } from "./ledger";
+import {
+  compareFindingLocations,
+  openImportantCount,
+  sortOpenImportantFindings,
+  trimLedgerForStorage,
+} from "./ledger";
+import { recordFirstRoundMetrics } from "./metrics";
 import { matchesExcludedGlob } from "./review-md";
+import { planRound } from "./skip";
 import type { StructuredOutput } from "./schema";
 import type { ReviewThreadSnapshot } from "./ports";
 import type {
@@ -46,7 +53,7 @@ import type {
   ReviewOutcome,
   Verification,
 } from "./types";
-import { computeDisposition as computeVerdictDisposition } from "./verdict";
+import { computeDispositionForLedger } from "./verdict";
 
 export interface ReduceInput {
   ledger: Ledger;
@@ -213,30 +220,13 @@ export function toReviewOutcome(
   return { findings, verifications };
 }
 
-function countOpenImportant(ledger: Ledger): number {
-  return ledger.findings.filter(
-    (finding) => finding.severity === "Important" && finding.status === "open",
-  ).length;
-}
-
-function suppressedCount(ledger: Ledger): number {
-  return (
-    ledger.totals.suppressed_repeats + ledger.totals.out_of_delta_suppressed
-  );
-}
-
 function dispositionsFor(
   work: ReduceWork,
   outcome: "review" | "escalated" | "skipped" | "error" | "config-error",
 ): Disposition {
-  return computeVerdictDisposition({
-    mode: work.input.config.mode,
-    round: work.ledger.round,
-    importantCount: countOpenImportant(work.ledger),
-    nitCount: work.shownNits.length,
-    suppressedCount: suppressedCount(work.ledger),
-    status: work.ledger.status,
+  return computeDispositionForLedger(work.ledger, work.input.config.mode, {
     outcome,
+    nitCount: work.shownNits.length,
   });
 }
 
@@ -254,13 +244,7 @@ export function reduceReview(input: ReduceInput): Reduction {
   if (input.staleHead) {
     return emptyReduction(
       ledgerBefore,
-      computeVerdictDisposition({
-        mode: input.config.mode,
-        round: input.ledger.round,
-        importantCount: countOpenImportant(input.ledger),
-        nitCount: 0,
-        suppressedCount: suppressedCount(input.ledger),
-        status: input.ledger.status,
+      computeDispositionForLedger(input.ledger, input.config.mode, {
         outcome: "skipped",
         stale: true,
       }),
@@ -282,28 +266,20 @@ export function reduceReview(input: ReduceInput): Reduction {
             : "skipped";
     return emptyReduction(
       ledger,
-      computeVerdictDisposition({
-        mode: input.config.mode,
-        round: ledger.round,
-        importantCount: countOpenImportant(ledger),
-        nitCount: 0,
-        suppressedCount: suppressedCount(ledger),
-        status: ledger.status,
-        outcome,
-      }),
+      computeDispositionForLedger(ledger, input.config.mode, { outcome }),
     );
   }
 
+  const plan = planRound({
+    ledger: input.ledger,
+    gate: input.gate,
+    eventAction: input.pr.eventAction,
+  });
   let work: ReduceWork = {
     input,
     ledger: cloneLedger(input.ledger),
-    round: input.ledger.round + 1,
-    mode:
-      input.ledger.round > 0 &&
-      (input.gate.reason === "run-incremental" ||
-        input.pr.eventAction === "synchronize")
-        ? "incremental"
-        : "full",
+    round: plan.round,
+    mode: plan.mode,
     findings: [...(input.outcome?.findings ?? [])],
     verifications: [...(input.outcome?.verifications ?? [])],
     newFindings: [],
@@ -421,7 +397,23 @@ export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
     const exact = work.ledger.findings.find(
       (entry) => entry.fingerprint === finding.fingerprint,
     );
+    const oscillationTarget =
+      finding.oscillationOf !== undefined
+        ? work.ledger.findings.find(
+            (entry) =>
+              entry.fingerprint === finding.oscillationOf &&
+              entry.status === "fixed",
+          )
+        : undefined;
     if (exact) {
+      if (oscillationTarget) {
+        // An exact-fingerprint A→B→A revert must reach stage 9 instead of
+        // being suppressed as a repeat or reopened as an ordinary finding.
+        if (finding.severity !== "Pre-existing") {
+          newFindings.push(finding);
+        }
+        continue;
+      }
       if (exact.status === "open") {
         exact.last_seen_round = Math.max(exact.last_seen_round, work.round);
       }
@@ -467,6 +459,11 @@ export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
           existing.summary = truncateText(finding.evidence, 500);
           existing.last_seen_round = work.round;
           delete existing.deferred_reason;
+          // A reopened regression gets a fresh thread/comment lifecycle.
+          delete existing.thread_id;
+          delete existing.thread_comment_id;
+          delete existing.last_seen_thread_comment_count;
+          existing.followup_replies = 0;
           if (finding.severity !== "Pre-existing") {
             newFindings.push(finding);
           }
@@ -537,7 +534,23 @@ export function applyAnchorGate(work: ReduceWork): ReduceWork {
     const ledgerFinding = work.ledger.findings.find(
       (entry) => entry.fingerprint === finding.fingerprint,
     );
-    if (!ledgerFinding || ledgerFinding.status !== "open") continue;
+    const oscillationCandidate =
+      finding.oscillationOf !== undefined &&
+      work.ledger.findings.some(
+        (entry) =>
+          entry.fingerprint === finding.oscillationOf &&
+          entry.status === "fixed",
+      );
+    if (ledgerFinding && ledgerFinding.status !== "open") {
+      if (oscillationCandidate) {
+        kept.push(finding);
+      }
+      continue;
+    }
+    if (!ledgerFinding) {
+      if (oscillationCandidate) kept.push(finding);
+      continue;
+    }
     const result = evaluateAnchorGate(finding, work.input.fixDiff, work.round, {
       existingFingerprints,
       fullReview: work.mode === "full",
@@ -598,11 +611,11 @@ export function applyReviewRulesFilters(work: ReduceWork): ReduceWork {
   const nitCap = Math.max(0, rules.nitCap);
   const nits = work.newFindings
     .filter((finding) => finding.severity === "Nit")
-    .sort(
-      (a, b) =>
-        a.file.localeCompare(b.file) ||
-        a.lineStart - b.lineStart ||
-        a.fingerprint.localeCompare(b.fingerprint),
+    .sort((a, b) =>
+      compareFindingLocations(
+        { file: a.file, line: a.lineStart, fingerprint: a.fingerprint },
+        { file: b.file, line: b.lineStart, fingerprint: b.fingerprint },
+      ),
     );
   if (nits.length > nitCap) {
     const kept = new Set(
@@ -620,11 +633,11 @@ export function truncateNitsAndPreExisting(work: ReduceWork): ReduceWork {
   const nitCap = work.input.rules?.nitCap ?? work.input.config.maxNits;
   const nits = work.newFindings
     .filter((finding) => finding.severity === "Nit")
-    .sort(
-      (a, b) =>
-        a.file.localeCompare(b.file) ||
-        a.lineStart - b.lineStart ||
-        a.fingerprint.localeCompare(b.fingerprint),
+    .sort((a, b) =>
+      compareFindingLocations(
+        { file: a.file, line: a.lineStart, fingerprint: a.fingerprint },
+        { file: b.file, line: b.lineStart, fingerprint: b.fingerprint },
+      ),
     );
   work.shownNits = nitCap > 0 ? nits.slice(0, nitCap) : [];
   return work;
@@ -646,7 +659,7 @@ export function finalizeRoundAndStatus(work: ReduceWork): ReduceWork {
     rules?.rulesSha ?? work.ledger.review_rules_sha;
   work.ledger.updated_at = new Date().toISOString();
 
-  const openImportant = countOpenImportant(work.ledger);
+  const openImportant = openImportantCount(work.ledger);
   const oscillationDetected = work.ledger.findings.some(
     (finding) =>
       finding.deferred_reason === "oscillation" &&
@@ -664,6 +677,8 @@ export function finalizeRoundAndStatus(work: ReduceWork): ReduceWork {
   } else {
     work.ledger.status = "converged";
   }
+
+  recordFirstRoundMetrics(work.ledger);
 
   const trimmed = trimLedgerForStorage(work.ledger);
   work.ledger = trimmed.ledger;
@@ -719,17 +734,7 @@ export function planActions(work: ReduceWork): ReduceWork {
   const { pr, config } = work.input;
   const { ledger } = work;
   const diff = work.input.fullDiff ?? work.input.fixDiff;
-  const openImportant = ledger.findings
-    .filter(
-      (finding) =>
-        finding.severity === "Important" && finding.status === "open",
-    )
-    .sort(
-      (a, b) =>
-        a.file.localeCompare(b.file) ||
-        (a.line_start ?? 1) - (b.line_start ?? 1) ||
-        a.fingerprint.localeCompare(b.fingerprint),
-    );
+  const openImportant = sortOpenImportantFindings(ledger);
 
   const actions: PlannedAction[] = [];
   actions.push(...closedSetThreadActions(work));
@@ -745,11 +750,11 @@ export function planActions(work: ReduceWork): ReduceWork {
     }> = [];
     const newImportant = work.newFindings
       .filter((finding) => finding.severity === "Important")
-      .sort(
-        (a, b) =>
-          a.file.localeCompare(b.file) ||
-          a.lineStart - b.lineStart ||
-          a.fingerprint.localeCompare(b.fingerprint),
+      .sort((a, b) =>
+        compareFindingLocations(
+          { file: a.file, line: a.lineStart, fingerprint: a.fingerprint },
+          { file: b.file, line: b.lineStart, fingerprint: b.fingerprint },
+        ),
       );
     for (const finding of newImportant) {
       const ledgerFinding = ledger.findings.find(

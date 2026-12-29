@@ -1,13 +1,36 @@
-import { buildReviewClaudeArgs, parseReviewConfig } from "./config";
-import { parseUnifiedDiff } from "./diff";
+import {
+  buildReviewClaudeArgs,
+  parsePrepareEnv,
+  parseReviewConfig,
+  type PreparedEnv,
+} from "./config";
+import {
+  planFixDiffFetch,
+  planFullDiffFetch,
+  parseUnifiedDiff,
+  type DiffFetchPlan,
+} from "./diff";
 import { findStickyComment } from "./formatter";
+import { resolveThreadOwnership } from "./identity";
+import { asRecord, asString, asStringOrUndefined } from "./json";
 import { emptyLedger, parseLedgerFromComment } from "./ledger";
 import type { Clock, GitPort, GitHubPort, StateStore } from "./ports";
 import { buildReviewPrompt } from "./prompt";
-import { buildEffectiveRules } from "./review-md";
+import {
+  buildEffectiveRules,
+  fallbackRulesBranch,
+  isSafeBranchName,
+  rulesSourceFor,
+  selectRulesBranch,
+} from "./review-md";
 import { parseReviewCommand } from "./commands";
-import { decideRun, detectOpenImportantStateChange, isBotActor } from "./skip";
-import { type ReviewState, statePath } from "./state";
+import {
+  decideRun,
+  detectOpenImportantStateChange,
+  isBotActor,
+  planRound,
+} from "./skip";
+import type { ReviewState } from "./state";
 import type {
   DiffIndex,
   EffectiveRules,
@@ -50,12 +73,6 @@ export interface PrepareResult {
   warnings: string[];
 }
 
-type AnyRecord = Record<string, any>;
-
-function asRecord(value: unknown): AnyRecord {
-  return value && typeof value === "object" ? (value as AnyRecord) : {};
-}
-
 function truncateString(
   value: string | undefined | null,
   maxLength: number,
@@ -68,20 +85,6 @@ function truncateString(
   return value.slice(0, Math.max(0, end));
 }
 
-function isSafeBranchName(branch: string): boolean {
-  return (
-    /^[A-Za-z0-9._/-]+$/.test(branch) &&
-    !branch.includes("..") &&
-    !branch.startsWith("/") &&
-    !branch.endsWith("/") &&
-    !branch.startsWith(".")
-  );
-}
-
-function detectBot(login: string, type: unknown): boolean {
-  return type === "Bot" || login.endsWith("[bot]");
-}
-
 function repoFromEvent(event: ReviewEventInput): {
   owner: string;
   repo: string;
@@ -89,27 +92,20 @@ function repoFromEvent(event: ReviewEventInput): {
 } {
   const payload = asRecord(event.payload);
   const repository = asRecord(payload.repository);
-  const owner =
-    repository.owner?.login ?? event.repository?.split("/")[0] ?? "unknown";
-  const repo = repository.name ?? event.repository?.split("/")[1] ?? "unknown";
-  const defaultBranch =
-    typeof repository.default_branch === "string"
-      ? repository.default_branch
-      : "main";
-  return {
-    owner: String(owner),
-    repo: String(repo),
-    defaultBranch,
-  };
+  const ownerLogin = asString(asRecord(repository.owner).login);
+  const repoName = asString(repository.name);
+  const [envOwner, envRepo] = (event.repository ?? "").split("/");
+  const owner = ownerLogin || envOwner || "unknown";
+  const repo = repoName || envRepo || "unknown";
+  const defaultBranch = asString(repository.default_branch) || "main";
+  return { owner, repo, defaultBranch };
 }
 
 function pullNumberFromEvent(event: ReviewEventInput): number {
   const payload = asRecord(event.payload);
-  const number =
-    payload.pull_request?.number ??
-    payload.issue?.number ??
-    payload.number ??
-    0;
+  const pullRequest = asRecord(payload.pull_request);
+  const issue = asRecord(payload.issue);
+  const number = pullRequest.number ?? issue.number ?? payload.number ?? 0;
   return typeof number === "number" ? number : 0;
 }
 
@@ -117,42 +113,46 @@ function placeholderPr(event: ReviewEventInput): PrContext {
   const { owner, repo } = repoFromEvent(event);
   const payload = asRecord(event.payload);
   const pullRequest = asRecord(payload.pull_request);
-  const actor = String(
-    event.actor ??
-      asRecord(payload.sender).login ??
-      asRecord(pullRequest.user).login ??
-      "unknown",
-  );
-  const authorLogin = String(asRecord(pullRequest.user).login ?? actor);
+  const sender = asRecord(payload.sender);
+  const user = asRecord(pullRequest.user);
+  const head = asRecord(pullRequest.head);
+  const base = asRecord(pullRequest.base);
+  const headRepo = asRecord(head.repo);
+  const actor =
+    event.actor || asString(sender.login) || asString(user.login) || "unknown";
+  const authorLogin = asString(user.login) || actor;
+  const headRepoFullName = asStringOrUndefined(headRepo.full_name);
   return {
     owner,
     repo,
     pullNumber: pullNumberFromEvent(event),
-    headSha: String(pullRequest.head?.sha ?? ""),
-    baseRef: String(pullRequest.base?.ref ?? ""),
-    baseSha: String(pullRequest.base?.sha ?? ""),
-    title: truncateString(String(pullRequest.title ?? ""), 1024),
-    body: truncateString(String(pullRequest.body ?? ""), 8000),
+    headSha: asString(head.sha),
+    baseRef: asString(base.ref),
+    baseSha: asString(base.sha),
+    title: truncateString(asString(pullRequest.title), 1024),
+    body: truncateString(asString(pullRequest.body), 8000),
     authorLogin,
-    authorType: detectBot(authorLogin, asRecord(pullRequest.user).type)
+    authorType: isBotActor(authorLogin, asStringOrUndefined(user.type))
       ? "Bot"
       : authorLogin === "unknown"
         ? "Unknown"
         : "User",
-    isDraft: Boolean(pullRequest.draft),
+    isDraft: pullRequest.draft === true,
     isFork:
-      Boolean(pullRequest.head?.repo?.fork) ||
-      (pullRequest.head?.repo?.full_name !== undefined &&
-        pullRequest.head?.repo?.full_name !== `${owner}/${repo}`),
+      headRepo.fork === true ||
+      (headRepoFullName !== undefined &&
+        headRepoFullName !== `${owner}/${repo}`),
     labels: Array.isArray(pullRequest.labels)
       ? pullRequest.labels
-          .map((label: AnyRecord) => String(label?.name ?? ""))
+          .map((label) => asString(asRecord(label).name))
           .filter(Boolean)
       : [],
     authorHasWrite: false,
     baseBranchProtected: false,
     actor,
-    actorType: detectBot(actor, asRecord(payload.sender).type) ? "Bot" : "User",
+    actorType: isBotActor(actor, asStringOrUndefined(sender.type))
+      ? "Bot"
+      : "User",
     eventName: event.name,
     eventAction: event.action,
   };
@@ -201,6 +201,11 @@ function skeletonGate(
   return gate;
 }
 
+interface PrepareIdentity {
+  viewerLogin: string | null;
+  botName: string | null;
+}
+
 function makeState(options: {
   createdAt: string;
   config: ReviewConfig;
@@ -213,6 +218,7 @@ function makeState(options: {
   threadsBefore?: ReviewState["threadsBefore"];
   fullDiffIndex?: DiffIndex | null;
   fixDiffIndex?: DiffIndex | null;
+  identity?: PrepareIdentity;
 }): ReviewState {
   return {
     version: 1,
@@ -227,6 +233,8 @@ function makeState(options: {
     threadsBefore: options.threadsBefore ?? [],
     fullDiffIndex: options.fullDiffIndex ?? null,
     fixDiffIndex: options.fixDiffIndex ?? null,
+    viewerLogin: options.identity?.viewerLogin ?? null,
+    botName: options.identity?.botName ?? null,
   };
 }
 
@@ -236,6 +244,7 @@ async function writeSkeleton(
     config: ReviewConfig;
     gate: GateDecision;
     pr: PrContext;
+    identity: PrepareIdentity;
     ledgerBefore?: Ledger;
     rules?: EffectiveRules;
     command?: ReviewCommand | null;
@@ -258,6 +267,7 @@ async function writeSkeleton(
     },
     command: input.command ?? null,
     threadsBefore: input.threadsBefore ?? [],
+    identity: input.identity,
   });
   await deps.store.write(state);
 }
@@ -268,8 +278,13 @@ function stickyLedger(
     authorLogin: string;
     authorType: string;
   }>,
+  identity: PrepareIdentity,
 ): { ledger: Ledger; warning?: string } {
-  const sticky = findStickyComment(comments);
+  const sticky = findStickyComment(
+    comments,
+    identity.viewerLogin,
+    identity.botName,
+  );
   if (!sticky) return { ledger: emptyLedger() };
   const parsed = parseLedgerFromComment(sticky.body);
   return {
@@ -280,7 +295,7 @@ function stickyLedger(
 
 async function loadPrContext(
   deps: PrepareDeps,
-  _config: ReviewConfig,
+  prepareEnv: PreparedEnv,
   event: ReviewEventInput,
 ): Promise<{
   pr: PrContext;
@@ -307,7 +322,10 @@ async function loadPrContext(
   if (!defaultBranch) defaultBranch = "main";
 
   let authorHasWrite = false;
-  if (snapshot.authorLogin && !snapshot.authorLogin.endsWith("[bot]")) {
+  if (
+    snapshot.authorLogin &&
+    !isBotActor(snapshot.authorLogin, snapshot.authorType)
+  ) {
     try {
       const permission = await deps.github.getCollaboratorPermission(
         snapshot.authorLogin,
@@ -321,18 +339,15 @@ async function loadPrContext(
   }
 
   const isFork = snapshot.headRepoIsFork;
-  const configuredBase = deps.env.BASE_BRANCH?.trim();
-  const trustedBaseCandidate =
-    configuredBase && isSafeBranchName(configuredBase)
-      ? configuredBase
-      : isSafeBranchName(snapshot.baseRef)
-        ? snapshot.baseRef
-        : defaultBranch;
-  const candidateRulesBranch =
-    authorHasWrite && !isFork ? trustedBaseCandidate : defaultBranch;
-  const rulesBranch = isSafeBranchName(candidateRulesBranch)
-    ? candidateRulesBranch
-    : defaultBranch;
+  const rulesBranch = selectRulesBranch({
+    ...(prepareEnv.baseBranch !== undefined
+      ? { configuredBase: prepareEnv.baseBranch }
+      : {}),
+    prBaseRef: snapshot.baseRef,
+    defaultBranch,
+    authorHasWrite,
+    isFork,
+  }).branch;
   let baseBranchProtected = false;
   try {
     baseBranchProtected = await deps.github.isBranchProtected(rulesBranch);
@@ -340,12 +355,9 @@ async function loadPrContext(
     baseBranchProtected = false;
   }
 
-  const actor = String(
-    event.actor ??
-      asRecord(payload.sender).login ??
-      snapshot.authorLogin ??
-      "unknown",
-  );
+  const sender = asRecord(payload.sender);
+  const actor =
+    event.actor || asString(sender.login) || snapshot.authorLogin || "unknown";
   const pr: PrContext = {
     owner,
     repo,
@@ -363,7 +375,9 @@ async function loadPrContext(
     authorHasWrite,
     baseBranchProtected,
     actor,
-    actorType: detectBot(actor, asRecord(payload.sender).type) ? "Bot" : "User",
+    actorType: isBotActor(actor, asStringOrUndefined(sender.type))
+      ? "Bot"
+      : "User",
     eventName: event.name,
     eventAction: event.action,
   };
@@ -375,6 +389,36 @@ interface DiffResult {
   fullDiffText: string;
   fixDiffIndex: DiffIndex | null;
   fixDiffText: string | null;
+}
+
+async function fetchDiffByPlan(
+  deps: PrepareDeps,
+  pullNumber: number,
+  plan: DiffFetchPlan,
+): Promise<string | null> {
+  if (plan.prefetchFrom && plan.sources.includes("git")) {
+    try {
+      await deps.git.fetchRef(plan.prefetchFrom, 1);
+    } catch {
+      // The previous head may already be present in the checkout.
+    }
+  }
+  for (const source of plan.sources) {
+    try {
+      let text: string | null = null;
+      if (source === "git") {
+        text = await deps.git.diff(plan.from, plan.to);
+      } else if (source === "github-pr") {
+        text = await deps.github.getPrUnifiedDiff(pullNumber);
+      } else {
+        text = await deps.github.getCompareUnifiedDiff(plan.from, plan.to);
+      }
+      if (text !== null) return text;
+    } catch {
+      // try the next fallback source
+    }
+  }
+  return null;
 }
 
 async function computeDiffs(
@@ -407,64 +451,25 @@ async function computeDiffs(
   } catch {
     mergeBase = null;
   }
-  const from = mergeBase ?? pr.baseSha;
-
-  let fullDiffText: string | null = null;
-  try {
-    fullDiffText = await deps.git.diff(from, pr.headSha);
-  } catch {
-    fullDiffText = null;
-  }
-  if (fullDiffText === null) {
-    try {
-      fullDiffText = await deps.github.getPrUnifiedDiff(pr.pullNumber);
-    } catch {
-      fullDiffText = null;
-    }
-  }
-  if (fullDiffText === null) {
-    try {
-      fullDiffText = await deps.github.getCompareUnifiedDiff(
-        pr.baseSha,
-        pr.headSha,
-      );
-    } catch {
-      fullDiffText = null;
-    }
-  }
+  const fullPlan = planFullDiffFetch({
+    mergeBase,
+    baseSha: pr.baseSha,
+    headSha: pr.headSha,
+  });
+  const fullDiffText = await fetchDiffByPlan(deps, pr.pullNumber, fullPlan);
   if (fullDiffText === null) {
     throw new Error("Unable to fetch the pull request diff");
   }
-
   const fullDiffIndex = parseUnifiedDiff(fullDiffText);
 
+  const fixPlan = planFixDiffFetch({
+    lastReviewedHeadSha: ledger.last_reviewed_head_sha,
+    headSha: pr.headSha,
+  });
   let fixDiffIndex: DiffIndex | null = null;
   let fixDiffText: string | null = null;
-  if (
-    ledger.last_reviewed_head_sha &&
-    ledger.last_reviewed_head_sha !== pr.headSha
-  ) {
-    const previous = ledger.last_reviewed_head_sha;
-    try {
-      await deps.git.fetchRef(previous, 1);
-    } catch {
-      // The previous head may already be present in the checkout.
-    }
-    try {
-      fixDiffText = await deps.git.diff(previous, pr.headSha);
-    } catch {
-      fixDiffText = null;
-    }
-    if (fixDiffText === null) {
-      try {
-        fixDiffText = await deps.github.getCompareUnifiedDiff(
-          previous,
-          pr.headSha,
-        );
-      } catch {
-        fixDiffText = null;
-      }
-    }
+  if (fixPlan) {
+    fixDiffText = await fetchDiffByPlan(deps, pr.pullNumber, fixPlan);
     if (fixDiffText !== null) {
       fixDiffIndex = parseUnifiedDiff(fixDiffText);
     }
@@ -516,11 +521,14 @@ async function loadRules(
   };
 
   let branch = rulesBranch;
-  let source: EffectiveRules["source"] =
-    pr.authorHasWrite && !pr.isFork ? "base" : "default";
+  let source: EffectiveRules["source"] = rulesSourceFor(
+    pr.authorHasWrite,
+    pr.isFork,
+  );
   let text = await fetchText(branch);
-  if (text === null && branch !== defaultBranch && defaultBranch) {
-    branch = defaultBranch;
+  const fallbackBranch = fallbackRulesBranch(branch, defaultBranch);
+  if (text === null && fallbackBranch) {
+    branch = fallbackBranch;
     source = "default";
     text = await fetchText(branch);
   }
@@ -579,17 +587,18 @@ export async function runPrepareReview(
     warnings.push(`Failed to clear previous review state: ${String(error)}`);
   }
 
-  const configResult = parseReviewConfig({
-    mode: env.REVIEW_MODE,
-    maxRounds: env.REVIEW_MAX_ROUNDS,
-    maxNits: env.REVIEW_MAX_NITS,
-    postInline: env.REVIEW_POST_INLINE,
-    subscriptionLabel: env.REVIEW_SUBSCRIPTION_LABEL,
-    maxTurns: env.REVIEW_MAX_TURNS,
-    maxBudgetUsd: env.REVIEW_MAX_BUDGET_USD,
-    triggerPhrase: env.TRIGGER_PHRASE,
-    allowedBots: env.ALLOWED_BOTS,
-  });
+  const prepareEnv = parsePrepareEnv(env);
+  const configResult = parseReviewConfig(prepareEnv.configInput);
+  let viewerLogin: string | null = null;
+  try {
+    viewerLogin = await deps.github.getAuthenticatedLogin();
+  } catch {
+    viewerLogin = null;
+  }
+  const identity: PrepareIdentity = {
+    viewerLogin,
+    botName: prepareEnv.botName ?? null,
+  };
 
   const fallbackPr = placeholderPr(deps.event);
 
@@ -602,6 +611,7 @@ export async function runPrepareReview(
         error: configResult.configError,
       }),
       pr: fallbackPr,
+      identity,
     });
     return {
       outputs: {
@@ -628,6 +638,7 @@ export async function runPrepareReview(
         command: options.command,
       }),
       pr: fallbackPr,
+      identity,
     });
     return {
       outputs: {
@@ -643,9 +654,7 @@ export async function runPrepareReview(
 
   const eventName = deps.event.name;
   const payload = asRecord(deps.event.payload);
-  const eventAction =
-    deps.event.action ??
-    (typeof payload.action === "string" ? payload.action : undefined);
+  const eventAction = deps.event.action ?? asStringOrUndefined(payload.action);
 
   let command: ReviewCommand | null = null;
   let issueIsPullRequest: boolean | undefined;
@@ -660,18 +669,17 @@ export async function runPrepareReview(
       return skipWithSkeleton("unsupported-event");
     }
     command = parseReviewCommand(
-      String(asRecord(payload.comment).body ?? ""),
+      asString(asRecord(payload.comment).body),
       config.triggerPhrase,
     );
     if (!command) {
       return skipWithSkeleton("not-command");
     }
     const commentUser = asRecord(asRecord(payload.comment).user);
+    const commentType = asStringOrUndefined(commentUser.type);
     commentAuthor = {
-      login: String(commentUser.login ?? ""),
-      ...(typeof commentUser.type === "string"
-        ? { type: commentUser.type }
-        : {}),
+      login: asString(commentUser.login),
+      ...(commentType !== undefined ? { type: commentType } : {}),
     };
   } else if (
     eventName !== "pull_request" &&
@@ -682,7 +690,7 @@ export async function runPrepareReview(
 
   let resolved: Awaited<ReturnType<typeof loadPrContext>>;
   try {
-    resolved = await loadPrContext(deps, config, deps.event);
+    resolved = await loadPrContext(deps, prepareEnv, deps.event);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     warnings.push(message);
@@ -691,6 +699,7 @@ export async function runPrepareReview(
       config,
       gate: skeletonGate(config.mode, "error", { error: message }),
       pr: fallbackPr,
+      identity,
     });
     return {
       outputs: {
@@ -713,7 +722,7 @@ export async function runPrepareReview(
 
   try {
     const comments = await deps.github.listIssueComments(pr.pullNumber);
-    const loaded = stickyLedger(comments);
+    const loaded = stickyLedger(comments, identity);
     ledger = loaded.ledger;
     if (loaded.warning) {
       warnings.push(loaded.warning);
@@ -721,7 +730,11 @@ export async function runPrepareReview(
     }
 
     try {
-      threads = await deps.github.listReviewThreads(pr.pullNumber);
+      threads = resolveThreadOwnership(
+        await deps.github.listReviewThreads(pr.pullNumber),
+        identity.viewerLogin,
+        identity.botName,
+      );
     } catch {
       threads = [];
     }
@@ -753,6 +766,7 @@ export async function runPrepareReview(
       ledgerBefore: ledger,
       rules,
       threadsBefore: threads,
+      identity,
     });
     return {
       outputs: {
@@ -794,7 +808,7 @@ export async function runPrepareReview(
     ledger,
     changeHash,
     rulesBranch: rulesBranchResult,
-    allowForkPrs: env.ALLOW_FORK_PRS === "true",
+    allowForkPrs: prepareEnv.allowForkPrs,
     eventName,
     eventAction,
     command,
@@ -809,10 +823,13 @@ export async function runPrepareReview(
   let finalGate = gate;
 
   if (gate.shouldRun) {
-    const round = gate.resetBudget ? 1 : ledger.round + 1;
-    const incremental =
-      ledger.round > 0 &&
-      (gate.reason === "run-incremental" || pr.eventAction === "synchronize");
+    const plan = planRound({
+      ledger,
+      gate,
+      eventAction: pr.eventAction,
+    });
+    const round = plan.round;
+    const incremental = plan.mode === "incremental";
     if (incremental && !diffs.fixDiffIndex) {
       const message = "Unable to compute the incremental diff for re-review";
       warnings.push(message);
@@ -839,6 +856,7 @@ export async function runPrepareReview(
         fullDiffIndex: diffs.fullDiffIndex,
         fixDiffIndex: diffs.fixDiffIndex,
         threadsBefore: threads,
+        identity,
       });
       await deps.store.write(errorState);
       return {
@@ -868,7 +886,7 @@ export async function runPrepareReview(
       existingThreads: threads,
     });
     claudeArgs = buildReviewClaudeArgs({
-      userClaudeArgs: env.USER_CLAUDE_ARGS,
+      userClaudeArgs: prepareEnv.userClaudeArgs,
       maxTurns: config.maxTurns,
       maxBudgetUsd: config.maxBudgetUsd,
     });
@@ -892,6 +910,7 @@ export async function runPrepareReview(
     threadsBefore: threads,
     fullDiffIndex: diffs.fullDiffIndex,
     fixDiffIndex: diffs.fixDiffIndex,
+    identity,
   });
   await deps.store.write(state);
 
@@ -905,11 +924,4 @@ export async function runPrepareReview(
     exitCode: 0,
     warnings,
   };
-}
-
-export function prepareStatePath(
-  env: Record<string, string | undefined>,
-): string {
-  const dir = env.REVIEW_STATE_DIR?.trim() || "/tmp/claude-review";
-  return statePath(dir);
 }

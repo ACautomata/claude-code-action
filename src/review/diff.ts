@@ -471,3 +471,48 @@ export function mergeInstanceLists(
   }
   return merged;
 }
+
+export type DiffSourceKind = "git" | "github-pr" | "github-compare";
+
+export interface DiffFetchPlan {
+  from: string;
+  to: string;
+  sources: DiffSourceKind[];
+  /** Ref to fetch before attempting git diff, when the checkout may lack it. */
+  prefetchFrom?: string;
+}
+
+/** Pure strategy for the full PR diff and its fallback sources. */
+export function planFullDiffFetch(input: {
+  mergeBase: string | null;
+  baseSha: string;
+  headSha: string;
+}): DiffFetchPlan {
+  return {
+    from: input.mergeBase ?? input.baseSha,
+    to: input.headSha,
+    sources: ["git", "github-pr", "github-compare"],
+  };
+}
+
+/**
+ * Pure strategy for the incremental fix diff between the last reviewed head
+ * and the current head. Null when there is no previous head or it is the same.
+ */
+export function planFixDiffFetch(input: {
+  lastReviewedHeadSha: string | null;
+  headSha: string;
+}): DiffFetchPlan | null {
+  if (
+    !input.lastReviewedHeadSha ||
+    input.lastReviewedHeadSha === input.headSha
+  ) {
+    return null;
+  }
+  return {
+    from: input.lastReviewedHeadSha,
+    to: input.headSha,
+    sources: ["git", "github-compare"],
+    prefetchFrom: input.lastReviewedHeadSha,
+  };
+}

@@ -1,6 +1,7 @@
 import type { ReviewThreadSnapshot } from "./ports";
 import { buildFullPrompt } from "./prompt-full";
 import { buildIncrementalPrompt } from "./prompt-incremental";
+import { planRound } from "./skip";
 import type {
   EffectiveRules,
   GateDecision,
@@ -110,10 +111,12 @@ function buildTaskBlock(
 }
 
 export function buildReviewPrompt(input: PromptBuildInput): string {
-  const incremental =
-    input.round > 1 &&
-    (input.gate.reason === "run-incremental" || input.diffSource === "fix");
-  const mode = incremental ? "incremental" : "full";
+  const mode = planRound({
+    ledger: input.ledger,
+    gate: input.gate,
+    eventAction: input.pr.eventAction,
+  }).mode;
+  const incremental = mode === "incremental";
 
   const rulesBlock = [
     `<base_rules source="${input.rules.source}" sha="${input.rules.rulesSha ?? "none"}" relaxations="${input.rules.relaxationsApplied ? "allowed" : input.rules.rejectedRelaxations.length > 0 ? "rejected" : "none"}">`,
@@ -151,21 +154,32 @@ export function buildReviewPrompt(input: PromptBuildInput): string {
     "",
   ].join("\n");
 
-  const tailSections = [
-    `<untrusted_pr_title>${title}</untrusted_pr_title>`,
-    `<untrusted_pr_description>${description}</untrusted_pr_description>`,
-    `<untrusted_author_replies>${authorReplies}</untrusted_author_replies>`,
-    `<untrusted_existing_findings>${existingFindings}</untrusted_existing_findings>`,
+  const titleBlock = `<untrusted_pr_title>${title}</untrusted_pr_title>`;
+  const descriptionBlock = `<untrusted_pr_description>${description}</untrusted_pr_description>`;
+  const repliesBlock = `<untrusted_author_replies>${authorReplies}</untrusted_author_replies>`;
+  const existingBlock = `<untrusted_existing_findings>${existingFindings}</untrusted_existing_findings>`;
+  const contractBlock = [
     "<output_contract>",
     "Return only a JSON object with `findings` and `verifications` matching the provided schema. Do not wrap it in a markdown fence.",
     "</output_contract>",
   ].join("\n");
+  const fixedSections = [
+    titleBlock,
+    descriptionBlock,
+    repliesBlock,
+    existingBlock,
+    contractBlock,
+  ];
+  const fixedLength = fixedSections.reduce(
+    (total, section) => total + section.length + 1,
+    0,
+  );
 
   const diffBudget = Math.max(
     0,
     Math.min(
       MAX_DIFF_CHARS,
-      MAX_PROMPT_CHARS - head.length - tailSections.length - 2_000,
+      MAX_PROMPT_CHARS - head.length - fixedLength - 2_000,
     ),
   );
   let truncated = false;
@@ -185,21 +199,17 @@ export function buildReviewPrompt(input: PromptBuildInput): string {
     sanitizeForPrompt(diffText, diffBudget) + truncationNote,
     "</untrusted_diff>",
   ].join("\n");
-
-  let prompt = [
-    head,
+  const prDataBlock = [
     "<untrusted_pr_data>",
-    `<untrusted_pr_title>${title}</untrusted_pr_title>`,
-    `<untrusted_pr_description>${description}</untrusted_pr_description>`,
+    titleBlock,
+    descriptionBlock,
     diffBlock,
-    `<untrusted_author_replies>${authorReplies}</untrusted_author_replies>`,
-    `<untrusted_existing_findings>${existingFindings}</untrusted_existing_findings>`,
+    repliesBlock,
+    existingBlock,
     "</untrusted_pr_data>",
-    "",
-    "<output_contract>",
-    "Return only a JSON object with `findings` and `verifications` matching the provided schema. Do not wrap it in a markdown fence.",
-    "</output_contract>",
   ].join("\n");
+
+  let prompt = [head, prDataBlock, "", contractBlock].join("\n");
 
   // Hard safety ceiling: step outputs travel through an environment variable.
   if (prompt.length > MAX_PROMPT_CHARS) {

@@ -76,6 +76,8 @@ export interface GitHubPort {
   getRefSha(branch: string): Promise<string | null>;
   getPrUnifiedDiff(n: number): Promise<string | null>;
   getCompareUnifiedDiff(base: string, head: string): Promise<string | null>;
+  /** Login of the authenticated viewer; null when it cannot be determined. */
+  getAuthenticatedLogin(): Promise<string | null>;
 }
 
 export interface GitPort {
@@ -84,7 +86,6 @@ export interface GitPort {
   mergeBase(a: string, b: string): Promise<string | null>;
   showFile(ref: string, path: string): Promise<string | null>;
   diff(from: string, to: string): Promise<string>;
-  fetchAndResolve(remoteRef: string, localRef: string): Promise<string | null>;
 }
 
 export interface StateStore {

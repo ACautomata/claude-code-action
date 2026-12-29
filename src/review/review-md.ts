@@ -389,3 +389,66 @@ export function matchesExcludedGlob(file: string, globs: string[]): boolean {
   const normalized = file.trim().replace(/\\/g, "/").replace(/^\.\//, "");
   return globs.some((glob) => globToRegExp(glob).test(normalized));
 }
+
+export function isSafeBranchName(branch: string): boolean {
+  return (
+    /^[A-Za-z0-9._/-]+$/.test(branch) &&
+    !branch.includes("..") &&
+    !branch.startsWith("/") &&
+    !branch.endsWith("/") &&
+    !branch.startsWith(".")
+  );
+}
+
+export interface RulesBranchInput {
+  configuredBase?: string;
+  prBaseRef: string;
+  defaultBranch: string;
+  authorHasWrite: boolean;
+  isFork: boolean;
+}
+
+export interface RulesBranchSelection {
+  branch: string;
+  source: "base" | "default";
+}
+
+export function rulesSourceFor(
+  authorHasWrite: boolean,
+  isFork: boolean,
+): "base" | "default" {
+  return authorHasWrite && !isFork ? "base" : "default";
+}
+
+/**
+ * Pure trust choice for which branch supplies REVIEW.md. Untrusted, bot, and
+ * fork authors always read the default branch; trusted authors use the
+ * configured/base branch when it is a safe branch name.
+ */
+export function selectRulesBranch(
+  input: RulesBranchInput,
+): RulesBranchSelection {
+  const configured = input.configuredBase?.trim();
+  const trustedBase =
+    configured && isSafeBranchName(configured)
+      ? configured
+      : isSafeBranchName(input.prBaseRef)
+        ? input.prBaseRef
+        : input.defaultBranch;
+  const candidate =
+    input.authorHasWrite && !input.isFork ? trustedBase : input.defaultBranch;
+  const branch = isSafeBranchName(candidate) ? candidate : input.defaultBranch;
+  return {
+    branch,
+    source: rulesSourceFor(input.authorHasWrite, input.isFork),
+  };
+}
+
+/** Fallback to the default branch when REVIEW.md is absent on the rules branch. */
+export function fallbackRulesBranch(
+  branch: string,
+  defaultBranch: string,
+): string | null {
+  if (!defaultBranch || branch === defaultBranch) return null;
+  return isSafeBranchName(defaultBranch) ? defaultBranch : null;
+}

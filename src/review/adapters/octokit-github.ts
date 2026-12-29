@@ -1,6 +1,7 @@
 import { createOctokit, type Octokits } from "../../github/api/client";
 import { retryWithBackoff } from "../../utils/retry";
 import { findingFingerprintsIn } from "../formatter";
+import { isOwnAuthor } from "../identity";
 import type {
   GitHubPort,
   IssueCommentRec,
@@ -111,6 +112,17 @@ export class OctokitGitHubAdapter implements GitHubPort {
     this.owner = options.owner;
     this.repo = options.repo;
     this.pullNumber = options.pullNumber;
+  }
+
+  async getAuthenticatedLogin(): Promise<string | null> {
+    try {
+      const { data } = await withRetry(() =>
+        this.octokit.rest.users.getAuthenticated(),
+      );
+      return data.login ?? null;
+    } catch {
+      return null;
+    }
   }
 
   async getPullRequest(n: number): Promise<PullRequestSnapshot | null> {
@@ -247,14 +259,16 @@ export class OctokitGitHubAdapter implements GitHubPort {
             isOurMarker,
           };
         });
-        // A thread belongs to us only when it was started by our identity or
-        // carries our finding marker on the root comment. A bot reply on a
-        // human thread must not make that thread ours.
+        // A thread belongs to us only when its root comment was authored by
+        // our own identity. A marker pasted by someone else or a bot reply on
+        // a human thread must not make that thread ours.
         const root = comments[0];
         const startedByUs = Boolean(
           root &&
-            (root.isOurMarker ||
-              (viewerLogin !== "" && root.authorLogin === viewerLogin)),
+            isOwnAuthor(
+              { authorLogin: root.authorLogin, authorType: root.authorType },
+              viewerLogin || null,
+            ),
         );
         threads.push({
           id: node.id,

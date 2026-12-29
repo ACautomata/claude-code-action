@@ -1,6 +1,8 @@
 import { mergeInstanceLists } from "./diff";
 import { normalizePath } from "./fingerprint";
 import { bodyHasFindingMarker } from "./formatter";
+import { openImportantFindings, sortByLedgerLocation } from "./ledger";
+import { recordFindingDismissed, recordFindingFixed } from "./metrics";
 import type { ReviewThreadSnapshot } from "./ports";
 import type { ReduceWork } from "./reducer";
 import type {
@@ -76,6 +78,13 @@ export function syncThreadStateStage(work: ReduceWork): ReduceWork {
         const commentId = threadRootCommentId(thread, finding);
         if (commentId !== undefined) finding.thread_comment_id = commentId;
       }
+      if (thread.isResolved) {
+        // The author manually resolved our own thread: treat the finding as
+        // dismissed unless a later code regression reopens it.
+        finding.status = "dismissed";
+        finding.last_seen_round = work.round;
+        recordFindingDismissed(work.ledger);
+      }
     }
   }
   return work;
@@ -93,23 +102,48 @@ function verificationsByFingerprint(
   return map;
 }
 
-/** Stage 3: apply closed-set verification results to open Important findings. */
+/**
+ * Stage 3: apply closed-set verification results to open Important findings.
+ * Runs for both incremental and full rounds whenever open Important findings
+ * exist in the ledger (for example a manual `@claude review` or a fresh
+ * budget after escalation).
+ */
 export function applyClosedSetVerificationsStage(work: ReduceWork): ReduceWork {
-  if (work.mode !== "incremental") return work;
-  const openImportant = work.ledger.findings.filter(
-    (finding) => finding.severity === "Important" && finding.status === "open",
+  const openImportant = openImportantFindings(work.ledger);
+  const resolvedThisRound = work.ledger.findings.filter(
+    (finding) =>
+      finding.severity === "Important" &&
+      finding.status === "dismissed" &&
+      finding.last_seen_round === work.round,
   );
+  if (openImportant.length === 0 && resolvedThisRound.length === 0) return work;
   const openFingerprints = new Set(
     openImportant.map((finding) => finding.fingerprint),
+  );
+  const resolvedFingerprints = new Set(
+    resolvedThisRound.map((finding) => finding.fingerprint),
   );
   const byFingerprint = verificationsByFingerprint(work.verifications);
 
   for (const verification of work.verifications) {
-    if (!openFingerprints.has(verification.fingerprint)) {
-      work.warnings.push(
-        `Ignoring verification for a finding that is not open Important: ${verification.fingerprint}.`,
-      );
+    if (
+      openFingerprints.has(verification.fingerprint) ||
+      resolvedFingerprints.has(verification.fingerprint)
+    ) {
+      continue;
     }
+    work.warnings.push(
+      `Ignoring verification for a finding that is not open Important: ${verification.fingerprint}.`,
+    );
+  }
+
+  for (const finding of resolvedThisRound) {
+    const verification = byFingerprint.get(finding.fingerprint);
+    if (verification?.verdict !== "FIXED") continue;
+    // A verified fix is more precise than the manual thread resolution.
+    finding.status = "fixed";
+    work.ledger.dismissed_total = Math.max(0, work.ledger.dismissed_total - 1);
+    recordFindingFixed(work.ledger);
   }
 
   for (const finding of openImportant) {
@@ -127,9 +161,11 @@ export function applyClosedSetVerificationsStage(work: ReduceWork): ReduceWork {
     switch (verification.verdict) {
       case "FIXED":
         finding.status = "fixed";
+        recordFindingFixed(work.ledger);
         break;
       case "DISMISSED_BY_REPLY":
         finding.status = "dismissed";
+        recordFindingDismissed(work.ledger);
         break;
       case "NOT_FIXED":
       default:
@@ -152,21 +188,15 @@ export function applyClosedSetVerificationsStage(work: ReduceWork): ReduceWork {
  */
 export function closedSetThreadActions(work: ReduceWork): PlannedAction[] {
   const actions: PlannedAction[] = [];
-  if (work.mode !== "incremental") return actions;
   const threads = work.input.existingThreads ?? [];
   const byFingerprint = verificationsByFingerprint(work.verifications);
-  const candidates = work.ledger.findings
-    .filter(
+  const candidates = sortByLedgerLocation(
+    work.ledger.findings.filter(
       (finding) =>
         finding.severity === "Important" &&
         finding.last_seen_round === work.round,
-    )
-    .sort(
-      (a, b) =>
-        a.file.localeCompare(b.file) ||
-        (a.line_start ?? 1) - (b.line_start ?? 1) ||
-        a.fingerprint.localeCompare(b.fingerprint),
-    );
+    ),
+  );
 
   for (const finding of candidates) {
     const verification = byFingerprint.get(finding.fingerprint);
@@ -179,6 +209,7 @@ export function closedSetThreadActions(work: ReduceWork): PlannedAction[] {
       followup &&
       finding.followup_replies < 1 &&
       ownThread &&
+      !ownThread.isResolved &&
       threadHasAuthorReply(ownThread, work.input.pr)
     ) {
       const commentId = threadRootCommentId(ownThread, finding);
@@ -238,6 +269,7 @@ export function applyOscillationDetectionStage(work: ReduceWork): ReduceWork {
     if (ledgerFinding) {
       ledgerFinding.status = "deferred";
       ledgerFinding.deferred_reason = "oscillation";
+      ledgerFinding.last_seen_round = work.round;
     }
     work.warnings.push(
       `Finding ${finding.fingerprint} reverses a previous fix (${finding.oscillationOf}); marking it as oscillation.`,

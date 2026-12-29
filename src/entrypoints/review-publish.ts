@@ -2,9 +2,9 @@ import * as core from "@actions/core";
 import { appendFile } from "node:fs/promises";
 import { OctokitGitHubAdapter } from "../review/adapters/octokit-github";
 import { StateFileStore } from "../review/adapters/state-file";
+import { parsePublishEnv } from "../review/config";
 import { emptyLedger } from "../review/ledger";
 import { runPublishReview } from "../review/publish-review";
-import { stateDirFromEnv } from "../review/state";
 
 function fallbackLedger(): string {
   return JSON.stringify(emptyLedger());
@@ -12,7 +12,8 @@ function fallbackLedger(): string {
 
 async function main(): Promise<void> {
   const env = process.env;
-  const store = new StateFileStore(stateDirFromEnv(env));
+  const publishEnv = parsePublishEnv(env);
+  const store = new StateFileStore(publishEnv.stateDir);
   const preState = await store.read().catch(() => null);
   const [envOwner = "", envRepo = ""] = (env.GITHUB_REPOSITORY ?? "").split(
     "/",
@@ -49,7 +50,7 @@ async function main(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     core.warning(`Review publishing failed unexpectedly: ${message}`);
-    exitCode = env.REVIEW_MODE === "enforce" ? 1 : 0;
+    exitCode = publishEnv.mode === "enforce" ? 1 : 0;
     summary = `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${message.slice(0, 500)}`;
   }
 

@@ -1,30 +1,20 @@
 import { z } from "zod";
+import { InstanceRefSchema } from "./schema";
+import {
+  CATEGORIES,
+  FINDING_STATUSES,
+  REVIEW_STATUSES,
+  SEVERITIES,
+} from "./types";
 import type { Ledger, LedgerFinding } from "./types";
 
-export const CategorySchema = z.enum([
-  "correctness",
-  "security",
-  "data-loss",
-  "error-handling",
-  "concurrency",
-  "type-safety",
-  "rule-violation",
-  "api-compat",
-  "performance",
-  "maintainability",
-  "style",
-  "other",
-]);
+export const CategorySchema = z.enum(CATEGORIES);
 
-export const SeveritySchema = z.enum(["Important", "Nit", "Pre-existing"]);
+export const SeveritySchema = z.enum(SEVERITIES);
 
-export const InstanceRefSchema = z
-  .object({
-    file: z.string().min(1).max(1024),
-    lineStart: z.number().int().min(1),
-    lineEnd: z.number().int().min(1),
-  })
-  .strict();
+export const FindingStatusSchema = z.enum(FINDING_STATUSES);
+
+export const ReviewStatusSchema = z.enum(REVIEW_STATUSES);
 
 export const LedgerFindingSchema = z
   .object({
@@ -32,7 +22,7 @@ export const LedgerFindingSchema = z
     file: z.string().min(1).max(1024),
     category: CategorySchema,
     severity: SeveritySchema,
-    status: z.enum(["open", "fixed", "dismissed", "deferred"]),
+    status: FindingStatusSchema,
     first_seen_round: z.number().int().min(1),
     last_seen_round: z.number().int().min(1),
     fix_attempts: z.number().int().min(0),
@@ -62,7 +52,7 @@ export const LedgerSchema = z
     round: z.number().int().min(0),
     last_reviewed_head_sha: z.string().nullable(),
     last_reviewed_change_hash: z.string().nullable(),
-    status: z.enum(["active", "converged", "escalated", "unsubscribed"]),
+    status: ReviewStatusSchema,
     findings: z.array(LedgerFindingSchema).max(500),
     review_rules_sha: z.string().nullable(),
     totals: z
@@ -72,6 +62,16 @@ export const LedgerSchema = z
         out_of_delta_suppressed: z.number().int().min(0),
       })
       .strict(),
+    fixed_total: z.number().int().min(0).default(0),
+    dismissed_total: z.number().int().min(0).default(0),
+    first_round_completed: z.boolean().default(false),
+    first_round_passed: z.boolean().nullable().default(null),
+    first_round_open_important: z
+      .number()
+      .int()
+      .min(0)
+      .nullable()
+      .default(null),
     reason: z.string().max(300).optional(),
     updated_at: z.string().optional(),
   })
@@ -98,7 +98,91 @@ export function emptyLedger(): Ledger {
       suppressed_repeats: 0,
       out_of_delta_suppressed: 0,
     },
+    fixed_total: 0,
+    dismissed_total: 0,
+    first_round_completed: false,
+    first_round_passed: null,
+    first_round_open_important: null,
   };
+}
+
+/** Open Important findings are the only findings that gate convergence. */
+export function openImportantCount(ledger: Pick<Ledger, "findings">): number {
+  return ledger.findings.filter(
+    (finding) => finding.severity === "Important" && finding.status === "open",
+  ).length;
+}
+
+export function openImportantFindings(ledger: Ledger): LedgerFinding[] {
+  return ledger.findings.filter(
+    (finding) => finding.severity === "Important" && finding.status === "open",
+  );
+}
+
+export function suppressedTotal(ledger: Pick<Ledger, "totals">): number {
+  return (
+    ledger.totals.suppressed_repeats + ledger.totals.out_of_delta_suppressed
+  );
+}
+
+export interface FindingLocation {
+  file: string;
+  line: number;
+  fingerprint: string;
+}
+
+/** Unified deterministic ordering for findings in summaries and actions. */
+export function compareFindingLocations(
+  a: FindingLocation,
+  b: FindingLocation,
+): number {
+  return (
+    a.file.localeCompare(b.file) ||
+    a.line - b.line ||
+    a.fingerprint.localeCompare(b.fingerprint)
+  );
+}
+
+export function ledgerFindingLocation(finding: LedgerFinding): FindingLocation {
+  return {
+    file: finding.file,
+    line: finding.line_start ?? 1,
+    fingerprint: finding.fingerprint,
+  };
+}
+
+export function compareLedgerFindings(
+  a: LedgerFinding,
+  b: LedgerFinding,
+): number {
+  return compareFindingLocations(
+    ledgerFindingLocation(a),
+    ledgerFindingLocation(b),
+  );
+}
+
+export function sortByLedgerLocation(
+  findings: LedgerFinding[],
+): LedgerFinding[] {
+  return [...findings].sort(compareLedgerFindings);
+}
+
+export function sortOpenImportantFindings(ledger: Ledger): LedgerFinding[] {
+  return sortByLedgerLocation(openImportantFindings(ledger));
+}
+
+export function cloneLedger(ledger: Ledger): Ledger {
+  return JSON.parse(JSON.stringify(ledger)) as Ledger;
+}
+
+export function markLedgerEscalated(
+  ledger: Ledger,
+  reason = "Round cap reached with open Important findings.",
+): Ledger {
+  const next = cloneLedger(ledger);
+  next.status = "escalated";
+  next.reason = reason;
+  return next;
 }
 
 function deepCloneLedger(ledger: Ledger): Ledger {
@@ -315,4 +399,39 @@ export function trimLedgerForStorage(input: Ledger): TrimLedgerResult {
     trimmed,
     warning: "Review Ledger was trimmed to fit the GitHub comment size limit.",
   };
+}
+
+const ANY_LEDGER_MARKER_RE =
+  /<!--\s*claude-review-ledger:v\d+:[A-Za-z0-9_-]+\s*-->/g;
+
+/** Version of the last Review Ledger marker in a comment body, if any. */
+export function lastLedgerMarkerVersion(body: string): number | null {
+  let version: number | null = null;
+  for (const match of body.matchAll(ANY_LEDGER_MARKER_RE)) {
+    if (match[0]) {
+      const versionMatch = /claude-review-ledger:v(\d+):/.exec(match[0]);
+      if (versionMatch?.[1]) version = Number(versionMatch[1]);
+    }
+  }
+  return version;
+}
+
+/**
+ * Replace the last ledger marker in an existing sticky body (or append one)
+ * with the current ledger marker, without disturbing the visible summary.
+ */
+export function replaceLedgerMarkerInBody(
+  body: string,
+  ledger: Ledger,
+): string {
+  const storage = trimLedgerForStorage(ledger);
+  const marker = encodeLedgerMarker(storage.ledger);
+  if (marker.length > MAX_LEDGER_MARKER_CHARS) return body;
+  const matches = [...body.matchAll(ANY_LEDGER_MARKER_RE)];
+  const last = matches.at(-1);
+  if (!last) {
+    return `${body.trimEnd()}\n\n${marker}`;
+  }
+  const start = last.index ?? 0;
+  return `${body.slice(0, start)}${marker}${body.slice(start + last[0].length)}`;
 }

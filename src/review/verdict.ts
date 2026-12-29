@@ -1,4 +1,5 @@
-import type { Disposition, Mode, ReviewStatus } from "./types";
+import { openImportantCount, suppressedTotal } from "./ledger";
+import type { Disposition, Ledger, Mode, ReviewStatus } from "./types";
 
 export type DispositionOutcome =
   | "review"
@@ -60,4 +61,37 @@ export function computeDisposition(input: DispositionInput): Disposition {
     verdict: failed ? "fail" : "pass",
     exitCode: failed && input.mode === "enforce" ? 1 : 0,
   };
+}
+
+export interface LedgerDispositionOptions {
+  outcome?: DispositionOutcome;
+  nitCount?: number;
+  stale?: boolean;
+}
+
+/** Build disposition input from a ledger snapshot in one place. */
+export function dispositionInputForLedger(
+  ledger: Ledger,
+  mode: Mode,
+  options: LedgerDispositionOptions = {},
+): DispositionInput {
+  const input: DispositionInput = {
+    mode,
+    round: ledger.round,
+    importantCount: openImportantCount(ledger),
+    nitCount: options.nitCount ?? 0,
+    suppressedCount: suppressedTotal(ledger),
+    status: ledger.status,
+  };
+  if (options.outcome !== undefined) input.outcome = options.outcome;
+  if (options.stale) input.stale = true;
+  return input;
+}
+
+export function computeDispositionForLedger(
+  ledger: Ledger,
+  mode: Mode,
+  options: LedgerDispositionOptions = {},
+): Disposition {
+  return computeDisposition(dispositionInputForLedger(ledger, mode, options));
 }

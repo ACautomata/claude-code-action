@@ -1,4 +1,5 @@
-import type { EscalationSummary, Ledger, LedgerFinding } from "./types";
+import { openImportantFindings, sortByLedgerLocation } from "./ledger";
+import type { EscalationSummary, Ledger } from "./types";
 
 export interface EscalationFindingLike {
   file: string;
@@ -41,14 +42,6 @@ function sanitizeText(text: string, maxLength = 200): string {
   return escapeHtml(truncated);
 }
 
-function compareFindings(a: LedgerFinding, b: LedgerFinding): number {
-  return (
-    a.file.localeCompare(b.file) ||
-    (a.line_start ?? 1) - (b.line_start ?? 1) ||
-    a.fingerprint.localeCompare(b.fingerprint)
-  );
-}
-
 /**
  * Deterministic per-round summary derived from the ledger snapshot. The
  * ledger does not store historical counts, so each round reports findings
@@ -56,9 +49,7 @@ function compareFindings(a: LedgerFinding, b: LedgerFinding): number {
  */
 export function buildRoundsTried(ledger: Ledger): EscalationRoundAttempt[] {
   const lastRound = Math.max(1, ledger.round);
-  const openImportantNow = ledger.findings.filter(
-    (finding) => finding.severity === "Important" && finding.status === "open",
-  ).length;
+  const openImportantNow = openImportantFindings(ledger).length;
   const attempts: EscalationRoundAttempt[] = [];
   for (let round = 1; round <= lastRound; round++) {
     const introducedImportant = ledger.findings.filter(
@@ -92,15 +83,12 @@ export function buildEscalationSummary(
   ledger: Ledger,
   maxRounds: number,
 ): EscalationSummary {
-  const openImportant = ledger.findings
-    .filter(
-      (finding) =>
-        finding.severity === "Important" && finding.status === "open",
-    )
-    .sort(compareFindings);
-  const oscillations = ledger.findings
-    .filter((finding) => finding.deferred_reason === "oscillation")
-    .sort(compareFindings);
+  const openImportant = sortByLedgerLocation(openImportantFindings(ledger));
+  const oscillations = sortByLedgerLocation(
+    ledger.findings.filter(
+      (finding) => finding.deferred_reason === "oscillation",
+    ),
+  );
   return {
     openImportant,
     roundsTried: buildRoundsTried(ledger),

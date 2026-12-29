@@ -1,3 +1,4 @@
+import { openImportantCount } from "./ledger";
 import type {
   GateDecision,
   Ledger,
@@ -6,6 +7,31 @@ import type {
   ReviewConfig,
   TriggerKind,
 } from "./types";
+
+export type ReviewRunMode = "full" | "incremental";
+
+export interface RoundPlan {
+  round: number;
+  mode: ReviewRunMode;
+}
+
+/**
+ * Single source of truth for round numbering and full-vs-incremental mode.
+ * Prompt building, prepare, and the reducer all call this pure function.
+ */
+export function planRound(input: {
+  ledger: Pick<Ledger, "round">;
+  gate: Pick<GateDecision, "reason" | "resetBudget">;
+  eventAction?: string;
+}): RoundPlan {
+  const baseRound = input.gate.resetBudget ? 0 : input.ledger.round;
+  const round = baseRound + 1;
+  const incremental =
+    baseRound > 0 &&
+    (input.gate.reason === "run-incremental" ||
+      input.eventAction === "synchronize");
+  return { round, mode: incremental ? "incremental" : "full" };
+}
 
 export interface CommandActorInfo {
   login: string;
@@ -150,10 +176,30 @@ function gateBase(input: DecideRunInput, trigger: TriggerKind): GateDecision {
   };
 }
 
-function openImportantCount(ledger: Ledger): number {
-  return ledger.findings.filter(
-    (finding) => finding.severity === "Important" && finding.status === "open",
-  ).length;
+function statusSkipReason(
+  ledger: Ledger,
+): "unsubscribed" | "escalated" | "converged" | null {
+  if (ledger.status === "unsubscribed") return "unsubscribed";
+  if (ledger.status === "escalated") return "escalated";
+  if (ledger.status === "converged") return "converged";
+  return null;
+}
+
+function skipOnSameState(
+  input: DecideRunInput,
+): "same-head" | "no-change" | null {
+  const { ledger, pr } = input;
+  if (ledger.round > 0 && pr.headSha === ledger.last_reviewed_head_sha) {
+    return "same-head";
+  }
+  if (
+    ledger.last_reviewed_change_hash !== null &&
+    input.changeHash === ledger.last_reviewed_change_hash &&
+    !input.hasOpenImportantStateChange
+  ) {
+    return "no-change";
+  }
+  return null;
 }
 
 /**
@@ -260,6 +306,14 @@ export function decideRun(input: DecideRunInput): GateDecision {
   }
 
   if (action === "opened" || action === "ready_for_review") {
+    const statusSkip = statusSkipReason(ledger);
+    if (statusSkip) {
+      return { ...gate, reason: statusSkip, trigger: action };
+    }
+    const sameStateSkip = skipOnSameState(input);
+    if (sameStateSkip) {
+      return { ...gate, reason: sameStateSkip, trigger: action };
+    }
     return {
       ...gate,
       shouldRun: true,
@@ -270,27 +324,16 @@ export function decideRun(input: DecideRunInput): GateDecision {
 
   // synchronize
   const openImportant = openImportantCount(ledger);
-  if (ledger.status === "unsubscribed") {
-    return { ...gate, reason: "unsubscribed" };
-  }
-  if (ledger.status === "escalated") {
-    return { ...gate, reason: "escalated" };
-  }
-  if (ledger.status === "converged") {
-    return { ...gate, reason: "converged" };
+  const statusSkip = statusSkipReason(ledger);
+  if (statusSkip) {
+    return { ...gate, reason: statusSkip };
   }
   if (!pr.labels.includes(config.subscriptionLabel)) {
     return { ...gate, reason: "unsubscribed" };
   }
-  if (ledger.round > 0 && pr.headSha === ledger.last_reviewed_head_sha) {
-    return { ...gate, reason: "same-head" };
-  }
-  if (
-    ledger.last_reviewed_change_hash !== null &&
-    input.changeHash === ledger.last_reviewed_change_hash &&
-    !input.hasOpenImportantStateChange
-  ) {
-    return { ...gate, reason: "no-change" };
+  const sameStateSkip = skipOnSameState(input);
+  if (sameStateSkip) {
+    return { ...gate, reason: sameStateSkip };
   }
   if (ledger.round >= config.maxRounds && openImportant > 0) {
     return {
