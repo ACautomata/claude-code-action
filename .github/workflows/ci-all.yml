@@ -1,5 +1,6 @@
 # Orchestrates all CI workflows - runs on PRs, pushes to main, and manual dispatch
-# Individual test workflows are called as reusable workflows
+# Individual test workflows are called as reusable workflows, one after another,
+# so they do not exceed the API endpoint's concurrency limits.
 name: CI All
 
 on:
@@ -17,6 +18,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   test-base-action:
+    needs: ci
     uses: ./.github/workflows/test-base-action.yml
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

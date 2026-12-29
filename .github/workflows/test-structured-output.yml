@@ -1,7 +1,6 @@
 name: Test Structured Outputs
 
 on:
-  pull_request:
   workflow_dispatch:
   workflow_call:
     secrets:
