@@ -2,8 +2,11 @@ import { evaluateAnchorGate } from "./anchor-gate";
 import {
   applyClosedSetVerificationsStage,
   applyOscillationDetectionStage,
+  closedSetThreadActions,
+  syncThreadStateStage,
 } from "./closed-set";
 import {
+  allowedRightRanges,
   hunkContainingLine,
   isAddedRightLine,
   isLineInHunks,
@@ -15,6 +18,7 @@ import {
   computeFingerprint,
   fileCategoryKey,
   normalizePath,
+  normalizeRootCause,
 } from "./fingerprint";
 import {
   formatInlineComment,
@@ -333,7 +337,7 @@ export function applyCommandPreprocessing(work: ReduceWork): ReduceWork {
 
 /** Stage 2 (Ticket 2): synchronize ledger state with native review threads. */
 export function syncThreadState(work: ReduceWork): ReduceWork {
-  return work;
+  return syncThreadStateStage(work);
 }
 
 /** Stage 3 (Ticket 2): closed-set verification results. */
@@ -341,20 +345,55 @@ export function applyClosedSetVerifications(work: ReduceWork): ReduceWork {
   return applyClosedSetVerificationsStage(work);
 }
 
-/** Stage 4 (Ticket 1): confidence filter, fingerprint dedup, new findings. */
+function anchorInFixDiff(finding: Finding, fixDiff: DiffIndex | null): boolean {
+  if (!fixDiff) return false;
+  const enabling = finding.enablingDiffLine;
+  if (enabling) {
+    if (
+      enabling.side === "RIGHT" &&
+      isAddedRightLine(fixDiff, enabling.file, enabling.line)
+    ) {
+      return true;
+    }
+    if (
+      enabling.side === "LEFT" &&
+      isRemovedLeftLine(fixDiff, enabling.file, enabling.line)
+    ) {
+      return true;
+    }
+  }
+  const ranges =
+    allowedRightRanges(fixDiff).get(normalizePath(finding.file)) ?? [];
+  return ranges.some(
+    ([start, end]) => finding.lineStart <= end && finding.lineEnd >= start,
+  );
+}
+
+function findExistingForFileCategory(
+  ledger: Ledger,
+  finding: Finding,
+): LedgerFinding | undefined {
+  const key = fileCategoryKey(finding.file, finding.category);
+  const candidates = ledger.findings.filter(
+    (entry) => fileCategoryKey(entry.file, entry.category) === key,
+  );
+  if (candidates.length === 0) return undefined;
+  const rootCause = normalizeRootCause(finding.rootCauseClass);
+  const byRootCause = candidates.find(
+    (entry) => normalizeRootCause(entry.root_cause_class ?? "") === rootCause,
+  );
+  if (byRootCause) return byRootCause;
+  return (
+    candidates.find((entry) => entry.status === "open") ??
+    candidates.find((entry) => entry.status !== "deferred") ??
+    candidates[0]
+  );
+}
+
+/** Stage 4 (Ticket 1/Ticket 2): confidence filter, fingerprint dedup, new findings. */
 export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
   const threshold = work.input.config.confidenceThreshold;
   const seenThisRound = new Set<string>();
-  const existingByFingerprint = new Map<string, LedgerFinding>();
-  const existingByFileCategory = new Map<string, LedgerFinding>();
-  for (const existing of work.ledger.findings) {
-    existingByFingerprint.set(existing.fingerprint, existing);
-    const key = fileCategoryKey(existing.file, existing.category);
-    if (!existingByFileCategory.has(key)) {
-      existingByFileCategory.set(key, existing);
-    }
-  }
-
   let suppressed = 0;
   let preExistingCount = 0;
   const newFindings: Finding[] = [];
@@ -369,31 +408,71 @@ export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
 
     if (finding.severity === "Pre-existing") preExistingCount++;
 
-    const existingFingerprint = existingByFingerprint.get(finding.fingerprint);
-    if (existingFingerprint) {
-      existingFingerprint.last_seen_round = Math.max(
-        existingFingerprint.last_seen_round,
-        work.round,
-      );
+    const exact = work.ledger.findings.find(
+      (entry) => entry.fingerprint === finding.fingerprint,
+    );
+    if (exact) {
+      if (exact.status === "open") {
+        exact.last_seen_round = Math.max(exact.last_seen_round, work.round);
+      }
       suppressed++;
       continue;
     }
 
-    const key = fileCategoryKey(finding.file, finding.category);
-    const existingCategory = existingByFileCategory.get(key);
-    if (existingCategory) {
-      if (existingCategory.status === "open") {
-        existingCategory.last_seen_round = Math.max(
-          existingCategory.last_seen_round,
-          work.round,
-        );
-        existingCategory.line_start = finding.lineStart;
-        existingCategory.line_end = finding.lineEnd;
-        existingCategory.anchor_hash = finding.anchorHash;
-        existingCategory.root_cause_class = finding.rootCauseClass;
+    const existing = findExistingForFileCategory(work.ledger, finding);
+    if (existing) {
+      const anchorChanged = (existing.anchor_hash ?? "") !== finding.anchorHash;
+      const inDelta =
+        work.round > 1 && anchorInFixDiff(finding, work.input.fixDiff);
+      if (existing.status === "open") {
+        if (anchorChanged && inDelta) {
+          existing.anchor_hash = finding.anchorHash;
+          existing.line_start = finding.lineStart;
+          existing.line_end = finding.lineEnd;
+          existing.root_cause_class = truncateText(finding.rootCauseClass, 120);
+          existing.summary = truncateText(finding.evidence, 500);
+          if (existing.last_seen_round < work.round) {
+            existing.fix_attempts += 1;
+          }
+          existing.last_seen_round = work.round;
+        } else {
+          suppressed++;
+        }
+        continue;
       }
-      suppressed++;
-      continue;
+      if (existing.status === "fixed" || existing.status === "dismissed") {
+        const reversesThisFix =
+          finding.oscillationOf !== undefined &&
+          finding.oscillationOf === existing.fingerprint &&
+          existing.status === "fixed";
+        if (anchorChanged && inDelta && !reversesThisFix) {
+          // A changed anchor inside the delta reopens a closed finding as a
+          // regression; untouched closed findings stay closed.
+          existing.status = "open";
+          existing.fingerprint = finding.fingerprint;
+          existing.anchor_hash = finding.anchorHash;
+          existing.line_start = finding.lineStart;
+          existing.line_end = finding.lineEnd;
+          existing.root_cause_class = truncateText(finding.rootCauseClass, 120);
+          existing.summary = truncateText(finding.evidence, 500);
+          existing.last_seen_round = work.round;
+          delete existing.deferred_reason;
+          if (finding.severity !== "Pre-existing") {
+            newFindings.push(finding);
+          }
+          continue;
+        }
+        if (!reversesThisFix) {
+          suppressed++;
+          continue;
+        }
+        // An oscillation (A→B→A) creates a new record that stage 9 defers.
+      }
+      // Deferred records only yield to a changed anchor inside the fix delta.
+      if (!(anchorChanged && inDelta)) {
+        suppressed++;
+        continue;
+      }
     }
 
     const ledgerFinding: LedgerFinding = {
@@ -425,7 +504,6 @@ export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
       ledgerFinding.deferred_reason = "pre_existing";
     }
     work.ledger.findings.push(ledgerFinding);
-    existingByFingerprint.set(ledgerFinding.fingerprint, ledgerFinding);
     if (finding.severity !== "Pre-existing") {
       newFindings.push(finding);
     }
@@ -585,6 +663,7 @@ export function planActions(work: ReduceWork): ReduceWork {
     );
 
   const actions: PlannedAction[] = [];
+  actions.push(...closedSetThreadActions(work));
 
   if (config.postInline) {
     const comments: Array<{
@@ -669,6 +748,9 @@ export function planActions(work: ReduceWork): ReduceWork {
       lineStart: finding.line_start ?? 1,
       category: finding.category,
       summary: finding.summary ?? "",
+      ...(finding.instances !== undefined
+        ? { instances: finding.instances }
+        : {}),
     })),
     nits: work.shownNits.map((finding) => ({
       file: finding.file,
