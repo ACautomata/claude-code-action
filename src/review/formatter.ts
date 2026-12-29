@@ -40,6 +40,25 @@ export function findingMarker(fingerprint: string): string {
   return `<!-- claude-review-finding:v1:${fingerprint} -->`;
 }
 
+const FINDING_MARKER_RE = /<!--\s*claude-review-finding:v1:([^\s>]+)\s*-->/g;
+
+/** Fingerprints embedded by finding markers in a comment body. */
+export function findingFingerprintsIn(body: string): string[] {
+  if (!body) return [];
+  const fingerprints: string[] = [];
+  for (const match of body.matchAll(FINDING_MARKER_RE)) {
+    if (match[1]) fingerprints.push(match[1]);
+  }
+  return fingerprints;
+}
+
+export function bodyHasFindingMarker(
+  body: string,
+  fingerprint: string,
+): boolean {
+  return findingFingerprintsIn(body).includes(fingerprint);
+}
+
 export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -149,6 +168,7 @@ export interface StickyImportantEntry {
   lineStart: number;
   category: Category;
   summary: string;
+  instances?: InstanceRef[];
 }
 
 export interface StickyNitEntry {
@@ -281,6 +301,17 @@ export function formatStickyComment(input: FormatStickyCommentInput): string {
       lines.push(
         `- \`${escapeHtml(finding.file)}:${finding.lineStart}\` (${finding.category}) — ${sanitizeContent(truncateLine(finding.summary, 200))}`,
       );
+      for (const instance of (finding.instances ?? []).slice(0, 20)) {
+        if (
+          instance.file === finding.file &&
+          instance.lineStart === finding.lineStart
+        ) {
+          continue;
+        }
+        lines.push(
+          `  - still present at \`${escapeHtml(instance.file)}:${instance.lineStart}\``,
+        );
+      }
     }
     lines.push("");
   }

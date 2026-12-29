@@ -1,5 +1,6 @@
 import { createOctokit, type Octokits } from "../../github/api/client";
 import { retryWithBackoff } from "../../utils/retry";
+import { findingFingerprintsIn } from "../formatter";
 import type {
   GitHubPort,
   IssueCommentRec,
@@ -233,7 +234,7 @@ export class OctokitGitHubAdapter implements GitHubPort {
       for (const node of connection.nodes) {
         const comments = (node.comments?.nodes ?? []).map((comment) => {
           const body = comment.body ?? "";
-          const isOurMarker = body.includes("<!-- claude-review-finding:v1:");
+          const isOurMarker = findingFingerprintsIn(body).length > 0;
           return {
             id: comment.id,
             databaseId: comment.databaseId,
@@ -246,10 +247,14 @@ export class OctokitGitHubAdapter implements GitHubPort {
             isOurMarker,
           };
         });
-        const startedByUs = comments.some(
-          (comment) =>
-            comment.isOurMarker ||
-            (viewerLogin !== "" && comment.authorLogin === viewerLogin),
+        // A thread belongs to us only when it was started by our identity or
+        // carries our finding marker on the root comment. A bot reply on a
+        // human thread must not make that thread ours.
+        const root = comments[0];
+        const startedByUs = Boolean(
+          root &&
+            (root.isOurMarker ||
+              (viewerLogin !== "" && root.authorLogin === viewerLogin)),
         );
         threads.push({
           id: node.id,

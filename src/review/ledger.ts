@@ -82,6 +82,7 @@ export const MAX_LEDGER_MARKER_CHARS = 32 * 1024;
 
 const LEDGER_MARKER_RE =
   /<!--\s*claude-review-ledger:v(\d+):([A-Za-z0-9_-]+)\s*-->/g;
+const MALFORMED_LEDGER_MARKER_RE = /<!--\s*claude-review-ledger:v\d+:/g;
 
 export function emptyLedger(): Ledger {
   return {
@@ -116,9 +117,35 @@ export interface DecodedLedger {
 }
 
 export function decodeLedgerMarker(body: string): DecodedLedger {
+  if (typeof body !== "string" || body === "") return { ledger: null };
   const matches = [...body.matchAll(LEDGER_MARKER_RE)];
-  const last = matches.at(-1);
-  if (!last) return { ledger: null };
+  let last = matches.at(-1);
+  if (!last) {
+    if (MALFORMED_LEDGER_MARKER_RE.test(body)) {
+      MALFORMED_LEDGER_MARKER_RE.lastIndex = 0;
+      return {
+        ledger: null,
+        warning:
+          "Review Ledger marker is malformed; rebuilding a new Ledger from empty state.",
+      };
+    }
+    return { ledger: null };
+  }
+  // A marker may be malformed even if an earlier valid one exists: the last
+  // marker is always the one this Action wrote, so a damaged last marker wins.
+  const allBegins = [...body.matchAll(MALFORMED_LEDGER_MARKER_RE)];
+  const lastBegin = allBegins.at(-1);
+  if (lastBegin && lastBegin.index !== undefined) {
+    const lastValidIndex = last.index ?? -1;
+    if (lastBegin.index > lastValidIndex) {
+      MALFORMED_LEDGER_MARKER_RE.lastIndex = 0;
+      return {
+        ledger: null,
+        warning:
+          "Review Ledger marker is malformed; rebuilding a new Ledger from empty state.",
+      };
+    }
+  }
   const version = last[1];
   const payload = last[2]!;
   if (version !== "1") {
@@ -155,7 +182,12 @@ export interface ParsedLedger {
   found: boolean;
 }
 
-export function parseLedgerFromComment(body: string): ParsedLedger {
+export function parseLedgerFromComment(
+  body: string | null | undefined,
+): ParsedLedger {
+  if (typeof body !== "string") {
+    return { ledger: emptyLedger(), rebuilt: false, found: false };
+  }
   const decoded = decodeLedgerMarker(body);
   if (decoded.ledger) {
     return { ledger: decoded.ledger, rebuilt: false, found: true };
