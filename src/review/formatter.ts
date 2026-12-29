@@ -1,0 +1,346 @@
+import {
+  encodeLedgerMarker,
+  MAX_LEDGER_MARKER_CHARS,
+  trimLedgerForStorage,
+} from "./ledger";
+import type {
+  Category,
+  EscalationSummary,
+  Finding,
+  InstanceRef,
+  Ledger,
+  SkipReason,
+  Verdict,
+} from "./types";
+
+export const STICKY_MARKER = "<!-- claude-review-summary:v1 -->";
+
+/**
+ * A sticky summary must both start with our marker and come from a bot
+ * identity. Ticket 5 tightens identity checks when the viewer login is
+ * available; Ticket 1 treats known bot accounts as our comments.
+ */
+export function isStickyComment(comment: {
+  body: string;
+  authorLogin: string;
+  authorType?: string;
+}): boolean {
+  const botLike =
+    comment.authorType === "Bot" || comment.authorLogin.endsWith("[bot]");
+  return botLike && comment.body.startsWith(STICKY_MARKER);
+}
+
+export function findStickyComment<
+  T extends { body: string; authorLogin: string; authorType?: string },
+>(comments: T[]): T | undefined {
+  return comments.find((comment) => isStickyComment(comment));
+}
+
+export function findingMarker(fingerprint: string): string {
+  return `<!-- claude-review-finding:v1:${fingerprint} -->`;
+}
+
+export function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function sanitizeContent(text: string, maxLength = 4000): string {
+  const cleaned = text
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  const truncated =
+    cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned;
+  return escapeHtml(truncated);
+}
+
+function truncateLine(text: string, maxLength: number): string {
+  const firstLine = text.split("\n")[0] ?? "";
+  return firstLine.length > maxLength
+    ? `${firstLine.slice(0, maxLength)}…`
+    : firstLine;
+}
+
+export function isCompleteSuggestion(patch: string): boolean {
+  const trimmed = patch.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("...")) return false;
+  if (/\bTODO\b/i.test(trimmed)) return false;
+  if (trimmed.includes("```")) return false;
+  return true;
+}
+
+function blobLink(
+  serverUrl: string,
+  owner: string,
+  repo: string,
+  headSha: string,
+  file: string,
+  line: number,
+): string {
+  const encodedPath = file
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `${serverUrl}/${owner}/${repo}/blob/${headSha}/${encodedPath}#L${line}`;
+}
+
+export interface FormatInlineCommentOptions {
+  headSha: string;
+  owner: string;
+  repo: string;
+  instances: InstanceRef[];
+  existingFingerprints: Set<string>;
+  serverUrl?: string;
+}
+
+export function formatInlineComment(
+  finding: Finding,
+  opts: FormatInlineCommentOptions,
+): string {
+  const serverUrl = opts.serverUrl ?? "https://github.com";
+  const lines: string[] = [findingMarker(finding.fingerprint)];
+  lines.push(
+    `**${finding.severity}** · \`${finding.category}\` · confidence ${finding.confidence.toFixed(2)}`,
+  );
+  lines.push("");
+  lines.push(
+    `[${finding.file}:${finding.lineStart}](${blobLink(serverUrl, opts.owner, opts.repo, opts.headSha, finding.file, finding.lineStart)})`,
+  );
+  lines.push("");
+  lines.push(sanitizeContent(finding.evidence));
+  if (finding.suggestedFix) {
+    lines.push("");
+    lines.push(`**Suggested fix:** ${sanitizeContent(finding.suggestedFix)}`);
+  }
+  if (
+    finding.suggestionPatch &&
+    isCompleteSuggestion(finding.suggestionPatch)
+  ) {
+    lines.push("");
+    lines.push("```suggestion");
+    lines.push(finding.suggestionPatch);
+    lines.push("```");
+  }
+  const otherInstances = opts.instances.filter(
+    (instance) =>
+      !(
+        instance.file === finding.file &&
+        instance.lineStart === finding.lineStart &&
+        instance.lineEnd === finding.lineEnd
+      ),
+  );
+  if (otherInstances.length > 0) {
+    lines.push("");
+    lines.push("**Also found at:**");
+    for (const instance of otherInstances) {
+      lines.push(
+        `- [${instance.file}:${instance.lineStart}](${blobLink(serverUrl, opts.owner, opts.repo, opts.headSha, instance.file, instance.lineStart)})`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+export interface StickyImportantEntry {
+  file: string;
+  lineStart: number;
+  category: Category;
+  summary: string;
+}
+
+export interface StickyNitEntry {
+  file: string;
+  lineStart: number;
+  summary: string;
+}
+
+export interface FormatStickyCommentInput {
+  ledger: Ledger;
+  round: number;
+  verdict: Verdict;
+  shownImportant: StickyImportantEntry[];
+  nits: StickyNitEntry[];
+  preExistingCount: number;
+  suppressed: { repeats: number; outOfDelta: number };
+  skippedReason?: SkipReason;
+  escalation?: EscalationSummary;
+  ruleNotes?: string[];
+  headSha: string;
+}
+
+export function formatEscalationSection(input: {
+  openImportant: Array<{
+    file: string;
+    line_start?: number;
+    summary?: string;
+  }>;
+  roundsTried: Array<{ round: number; outcome: string }>;
+  maxRounds: number;
+}): string {
+  const lines: string[] = [];
+  lines.push("### Escalation — review round cap reached");
+  lines.push("");
+  lines.push(
+    `Automatic re-review stopped after ${input.maxRounds} round(s) with ${input.openImportant.length} open Important finding(s).`,
+  );
+  if (input.openImportant.length > 0) {
+    lines.push("");
+    lines.push("Open Important findings:");
+    for (const finding of input.openImportant) {
+      const location = `${finding.file}:${finding.line_start ?? 1}`;
+      lines.push(
+        `- \`${location}\` — ${sanitizeContent(truncateLine(finding.summary ?? "", 200))}`,
+      );
+    }
+  }
+  if (input.roundsTried.length > 0) {
+    lines.push("");
+    lines.push("Rounds tried:");
+    for (const attempt of input.roundsTried) {
+      lines.push(`- Round ${attempt.round}: ${attempt.outcome}`);
+    }
+  }
+  lines.push("");
+  lines.push(
+    "This is a signal to step back and reconsider the approach rather than keep patching individual symptoms.",
+  );
+  lines.push(
+    "请退一步重新考虑整体方案 / 转人工 review，而不是继续自动循环修复细节。",
+  );
+  return lines.join("\n");
+}
+
+export function formatSkippedSummary(reason: SkipReason | string): string {
+  switch (reason) {
+    case "draft":
+      return "Skipped: the pull request is a draft.";
+    case "unsubscribed":
+      return "Skipped: the pull request is not subscribed to automatic review.";
+    case "converged":
+      return "Skipped: the review has already converged.";
+    case "escalated":
+      return "Skipped: review already reached the round cap and escalated.";
+    case "same-head":
+      return "Skipped: this head commit was already reviewed.";
+    case "no-change":
+      return "Skipped: the pull request diff has not changed since the last review.";
+    case "not-command":
+      return "Skipped: the comment is not a review command.";
+    case "not-pr":
+      return "Skipped: the comment is not on a pull request.";
+    case "permission-denied":
+      return "Skipped: the command actor does not have permission.";
+    case "bot-actor":
+      return "Skipped: bot actors are not allowed to trigger review.";
+    case "fork-refused":
+      return "Skipped: pull requests from forks are not allowed.";
+    case "unsupported-event":
+      return "Skipped: this event is not supported for automated review.";
+    case "command-stop":
+      return "Skipped: automatic review was stopped for this pull request.";
+    case "config-error":
+      return "Review configuration is invalid.";
+    case "error":
+      return "Skipped: review preparation failed.";
+    default:
+      return `Skipped: ${reason}`;
+  }
+}
+
+export function formatStickyComment(input: FormatStickyCommentInput): string {
+  const lines: string[] = [STICKY_MARKER];
+  lines.push("## Claude Code Review");
+  lines.push("");
+  lines.push(`**Verdict:** \`${input.verdict}\` · **Round:** ${input.round}`);
+  lines.push(`**Head:** \`${input.headSha}\``);
+  lines.push("");
+
+  if (input.skippedReason) {
+    lines.push(
+      `**Status:** ${sanitizeContent(formatSkippedSummary(input.skippedReason))}`,
+    );
+    lines.push("");
+  }
+
+  lines.push("| Metric | Count |");
+  lines.push("| --- | --- |");
+  lines.push(`| Open Important | ${input.shownImportant.length} |`);
+  lines.push(`| Nits shown | ${input.nits.length} |`);
+  lines.push(`| Pre-existing | ${input.preExistingCount} |`);
+  lines.push(
+    `| Suppressed | ${input.suppressed.repeats + input.suppressed.outOfDelta} (repeats ${input.suppressed.repeats}, out-of-delta ${input.suppressed.outOfDelta}) |`,
+  );
+  lines.push("");
+
+  if (input.shownImportant.length > 0) {
+    lines.push("### Important findings");
+    for (const finding of input.shownImportant.slice(0, 50)) {
+      lines.push(
+        `- \`${escapeHtml(finding.file)}:${finding.lineStart}\` (${finding.category}) — ${sanitizeContent(truncateLine(finding.summary, 200))}`,
+      );
+    }
+    lines.push("");
+  }
+
+  if (input.nits.length > 0) {
+    lines.push("### Nits");
+    for (const nit of input.nits.slice(0, 50)) {
+      lines.push(
+        `- \`${escapeHtml(nit.file)}:${nit.lineStart}\` — ${sanitizeContent(truncateLine(nit.summary, 200))}`,
+      );
+    }
+    lines.push("");
+  }
+
+  if (input.preExistingCount > 0) {
+    lines.push(
+      `### Pre-existing\n\n${input.preExistingCount} pre-existing finding(s) were noted and counted, but not posted inline.`,
+    );
+    lines.push("");
+  }
+
+  if (input.suppressed.repeats > 0 || input.suppressed.outOfDelta > 0) {
+    lines.push("### Suppressed");
+    lines.push(
+      `- ${input.suppressed.repeats} repeat finding(s) already tracked or outside the delta.`,
+    );
+    lines.push(
+      `- ${input.suppressed.outOfDelta} finding(s) outside the scope of this re-review were not posted.`,
+    );
+    lines.push("");
+  }
+
+  if (input.ruleNotes && input.ruleNotes.length > 0) {
+    lines.push("### Rule notes");
+    for (const note of input.ruleNotes) {
+      lines.push(`- ${sanitizeContent(note)}`);
+    }
+    lines.push("");
+  }
+
+  if (input.escalation) {
+    lines.push(
+      formatEscalationSection({
+        openImportant: input.escalation.openImportant,
+        roundsTried: input.escalation.roundsTried,
+        maxRounds: input.escalation.maxRounds,
+      }),
+    );
+    lines.push("");
+  }
+
+  const storage = trimLedgerForStorage(input.ledger);
+  const marker = encodeLedgerMarker(storage.ledger);
+  if (marker.length <= MAX_LEDGER_MARKER_CHARS) {
+    lines.push(marker);
+  } else {
+    lines.push(
+      "> Review Ledger marker omitted because it exceeds the GitHub comment size limit.",
+    );
+  }
+
+  return lines.join("\n");
+}

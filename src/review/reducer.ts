@@ -1,0 +1,708 @@
+import { evaluateAnchorGate } from "./anchor-gate";
+import {
+  applyClosedSetVerificationsStage,
+  applyOscillationDetectionStage,
+} from "./closed-set";
+import {
+  hunkContainingLine,
+  isAddedRightLine,
+  isLineInHunks,
+  isRemovedLeftLine,
+  mergeInstanceLists,
+} from "./diff";
+import {
+  anchorHash as hashAnchor,
+  computeFingerprint,
+  fileCategoryKey,
+  normalizePath,
+} from "./fingerprint";
+import {
+  formatInlineComment,
+  formatStickyComment,
+  STICKY_MARKER,
+} from "./formatter";
+import { trimLedgerForStorage } from "./ledger";
+import type { StructuredOutput } from "./schema";
+import type { ReviewThreadSnapshot } from "./ports";
+import type {
+  Category,
+  DiffIndex,
+  Disposition,
+  EffectiveRules,
+  EscalationSummary,
+  Finding,
+  GateDecision,
+  InstanceRef,
+  Ledger,
+  LedgerFinding,
+  PlannedAction,
+  PrContext,
+  Reduction,
+  ReviewConfig,
+  ReviewOutcome,
+  Verification,
+} from "./types";
+import { computeDisposition as computeVerdictDisposition } from "./verdict";
+
+export interface ReduceInput {
+  ledger: Ledger;
+  pr: PrContext;
+  config: ReviewConfig;
+  gate: GateDecision;
+  outcome: ReviewOutcome | null;
+  fullDiff: DiffIndex | null;
+  fixDiff: DiffIndex | null;
+  existingThreads: ReviewThreadSnapshot[];
+  staleHead?: boolean;
+  /** Effective rules from prepare (Ticket 6 fills the mechanical filters). */
+  rules?: EffectiveRules;
+}
+
+export interface ReduceWork {
+  input: ReduceInput;
+  ledger: Ledger;
+  round: number;
+  mode: "full" | "incremental";
+  findings: Finding[];
+  verifications: Verification[];
+  newFindings: Finding[];
+  shownNits: Finding[];
+  preExistingCount: number;
+  actions: PlannedAction[];
+  disposition?: Disposition;
+  warnings: string[];
+  stale: boolean;
+  noop: boolean;
+}
+
+function cloneLedger(ledger: Ledger): Ledger {
+  return JSON.parse(JSON.stringify(ledger)) as Ledger;
+}
+
+function truncateText(
+  value: string | undefined,
+  maxLength: number,
+): string | undefined {
+  if (value === undefined) return undefined;
+  return value.length <= maxLength ? value : `${value.slice(0, maxLength)}…`;
+}
+
+function anchorLinesForFinding(
+  raw: StructuredOutput["findings"][number],
+  diff: DiffIndex | null,
+): string[] {
+  const file = normalizePath(raw.file);
+  const lineStart = raw.line_start;
+  const lineEnd = Math.max(lineStart, raw.line_end ?? lineStart);
+  const entry = diff?.files[file];
+  const lines: string[] = [];
+  if (entry) {
+    for (let line = lineStart; line <= lineEnd; line++) {
+      const content = entry.newLines[String(line)];
+      if (content !== undefined) lines.push(content);
+    }
+  }
+  if (lines.length > 0) return lines;
+  const firstEvidenceLine = (raw.evidence ?? "").split("\n")[0] ?? "";
+  return firstEvidenceLine ? [firstEvidenceLine] : [];
+}
+
+function isInDiff(
+  raw: StructuredOutput["findings"][number],
+  file: string,
+  lineStart: number,
+  lineEnd: number,
+  diff: DiffIndex | null,
+): boolean {
+  if (!diff) return false;
+  if (
+    isLineInHunks(diff, file, lineStart) ||
+    isLineInHunks(diff, file, lineEnd)
+  ) {
+    return true;
+  }
+  const enabling = raw.enabling_diff_line;
+  if (enabling) {
+    return enabling.side === "RIGHT"
+      ? isAddedRightLine(diff, enabling.file, enabling.line)
+      : isRemovedLeftLine(diff, enabling.file, enabling.line);
+  }
+  return false;
+}
+
+export function toReviewOutcome(
+  structured: StructuredOutput,
+  diff: DiffIndex | null,
+): ReviewOutcome {
+  const findings: Finding[] = structured.findings.map((raw) => {
+    const file = normalizePath(raw.file);
+    const lineStart = raw.line_start;
+    const lineEnd = Math.max(lineStart, raw.line_end ?? lineStart);
+    const anchorLines = anchorLinesForFinding(raw, diff);
+    const fingerprint = computeFingerprint({
+      file,
+      category: raw.category,
+      anchorLines,
+    });
+    const allInstances: InstanceRef[] = (raw.all_instances ?? []).map(
+      (instance) => {
+        const instanceStart = instance.line_start;
+        return {
+          file: normalizePath(instance.file),
+          lineStart: instanceStart,
+          lineEnd: Math.max(instanceStart, instance.line_end ?? instanceStart),
+        };
+      },
+    );
+    const finding: Finding = {
+      fingerprint,
+      file,
+      category: raw.category as Category,
+      severity: raw.severity,
+      confidence: raw.confidence,
+      evidence: raw.evidence,
+      rootCauseClass: raw.root_cause_class,
+      lineStart,
+      lineEnd,
+      allInstances,
+      inDiff: isInDiff(raw, file, lineStart, lineEnd, diff),
+      anchorHash: hashAnchor(anchorLines),
+    };
+    if (raw.suggested_fix !== undefined)
+      finding.suggestedFix = raw.suggested_fix;
+    if (raw.suggestion_patch !== undefined) {
+      finding.suggestionPatch = raw.suggestion_patch;
+    }
+    if (raw.enabling_diff_line !== undefined) {
+      finding.enablingDiffLine = {
+        file: normalizePath(raw.enabling_diff_line.file),
+        side: raw.enabling_diff_line.side,
+        line: raw.enabling_diff_line.line,
+      };
+    }
+    if (raw.oscillation_of !== undefined)
+      finding.oscillationOf = raw.oscillation_of;
+    return finding;
+  });
+
+  const verifications: Verification[] = structured.verifications.map((raw) => {
+    const verification: Verification = {
+      fingerprint: raw.fingerprint,
+      verdict: raw.verdict,
+      evidence: raw.evidence,
+      remainingInstances: (raw.remaining_instances ?? []).map((instance) => {
+        const start = instance.line_start;
+        return {
+          file: normalizePath(instance.file),
+          lineStart: start,
+          lineEnd: Math.max(start, instance.line_end ?? start),
+        };
+      }),
+    };
+    if (raw.followup_reply !== undefined) {
+      verification.followupReply = raw.followup_reply;
+    }
+    return verification;
+  });
+
+  return { findings, verifications };
+}
+
+function countOpenImportant(ledger: Ledger): number {
+  return ledger.findings.filter(
+    (finding) => finding.severity === "Important" && finding.status === "open",
+  ).length;
+}
+
+function suppressedCount(ledger: Ledger): number {
+  return (
+    ledger.totals.suppressed_repeats + ledger.totals.out_of_delta_suppressed
+  );
+}
+
+function dispositionsFor(
+  work: ReduceWork,
+  outcome: "review" | "escalated" | "skipped" | "error" | "config-error",
+): Disposition {
+  return computeVerdictDisposition({
+    mode: work.input.config.mode,
+    round: work.ledger.round,
+    importantCount: countOpenImportant(work.ledger),
+    nitCount: work.shownNits.length,
+    suppressedCount: suppressedCount(work.ledger),
+    status: work.ledger.status,
+    outcome,
+  });
+}
+
+function emptyReduction(ledger: Ledger, disposition: Disposition): Reduction {
+  return {
+    nextLedger: ledger,
+    actions: [],
+    disposition,
+  };
+}
+
+export function reduceReview(input: ReduceInput): Reduction {
+  const ledgerBefore = cloneLedger(input.ledger);
+
+  if (input.staleHead) {
+    return emptyReduction(
+      ledgerBefore,
+      computeVerdictDisposition({
+        mode: input.config.mode,
+        round: input.ledger.round,
+        importantCount: countOpenImportant(input.ledger),
+        nitCount: 0,
+        suppressedCount: suppressedCount(input.ledger),
+        status: input.ledger.status,
+        outcome: "skipped",
+        stale: true,
+      }),
+    );
+  }
+
+  if (!input.gate.shouldRun || input.outcome === null) {
+    const outcome =
+      input.gate.reason === "config-error"
+        ? "config-error"
+        : input.gate.reason === "error"
+          ? "error"
+          : input.gate.escalationOnly || input.gate.reason === "escalated"
+            ? "escalated"
+            : "skipped";
+    return emptyReduction(
+      ledgerBefore,
+      computeVerdictDisposition({
+        mode: input.config.mode,
+        round: input.ledger.round,
+        importantCount: countOpenImportant(input.ledger),
+        nitCount: 0,
+        suppressedCount: suppressedCount(input.ledger),
+        status: input.ledger.status,
+        outcome,
+      }),
+    );
+  }
+
+  let work: ReduceWork = {
+    input,
+    ledger: cloneLedger(input.ledger),
+    round: input.ledger.round + 1,
+    mode:
+      input.ledger.round > 0 &&
+      (input.gate.reason === "run-incremental" ||
+        input.pr.eventAction === "synchronize")
+        ? "incremental"
+        : "full",
+    findings: [...(input.outcome?.findings ?? [])],
+    verifications: [...(input.outcome?.verifications ?? [])],
+    newFindings: [],
+    shownNits: [],
+    preExistingCount: 0,
+    actions: [],
+    warnings: [],
+    stale: false,
+    noop: false,
+  };
+
+  work = applyCommandPreprocessing(work);
+  work = syncThreadState(work);
+  work = applyClosedSetVerifications(work);
+  work = filterAndDedupFindings(work);
+  work = applyAnchorGate(work);
+  work = aggregateSameClassInstances(work);
+  work = applyReviewRulesFilters(work);
+  work = truncateNitsAndPreExisting(work);
+  work = applyOscillationDetection(work);
+  work = finalizeRoundAndStatus(work);
+  work = planActions(work);
+  work = computeDisposition(work);
+
+  return {
+    nextLedger: work.ledger,
+    actions: work.actions,
+    disposition: work.disposition!,
+  };
+}
+
+/** Stage 1 (Ticket 4): command preprocessing such as stop/reset. */
+export function applyCommandPreprocessing(work: ReduceWork): ReduceWork {
+  return work;
+}
+
+/** Stage 2 (Ticket 2): synchronize ledger state with native review threads. */
+export function syncThreadState(work: ReduceWork): ReduceWork {
+  return work;
+}
+
+/** Stage 3 (Ticket 2): closed-set verification results. */
+export function applyClosedSetVerifications(work: ReduceWork): ReduceWork {
+  return applyClosedSetVerificationsStage(work);
+}
+
+/** Stage 4 (Ticket 1): confidence filter, fingerprint dedup, new findings. */
+export function filterAndDedupFindings(work: ReduceWork): ReduceWork {
+  const threshold = work.input.config.confidenceThreshold;
+  const seenThisRound = new Set<string>();
+  const existingByFingerprint = new Map<string, LedgerFinding>();
+  const existingByFileCategory = new Map<string, LedgerFinding>();
+  for (const existing of work.ledger.findings) {
+    existingByFingerprint.set(existing.fingerprint, existing);
+    const key = fileCategoryKey(existing.file, existing.category);
+    if (!existingByFileCategory.has(key)) {
+      existingByFileCategory.set(key, existing);
+    }
+  }
+
+  let suppressed = 0;
+  let preExistingCount = 0;
+  const newFindings: Finding[] = [];
+
+  for (const finding of work.findings) {
+    if (finding.confidence < threshold) continue;
+    if (seenThisRound.has(finding.fingerprint)) {
+      suppressed++;
+      continue;
+    }
+    seenThisRound.add(finding.fingerprint);
+
+    if (finding.severity === "Pre-existing") preExistingCount++;
+
+    const existingFingerprint = existingByFingerprint.get(finding.fingerprint);
+    if (existingFingerprint) {
+      existingFingerprint.last_seen_round = Math.max(
+        existingFingerprint.last_seen_round,
+        work.round,
+      );
+      suppressed++;
+      continue;
+    }
+
+    const key = fileCategoryKey(finding.file, finding.category);
+    const existingCategory = existingByFileCategory.get(key);
+    if (existingCategory) {
+      if (existingCategory.status === "open") {
+        existingCategory.last_seen_round = Math.max(
+          existingCategory.last_seen_round,
+          work.round,
+        );
+        existingCategory.line_start = finding.lineStart;
+        existingCategory.line_end = finding.lineEnd;
+        existingCategory.anchor_hash = finding.anchorHash;
+        existingCategory.root_cause_class = finding.rootCauseClass;
+      }
+      suppressed++;
+      continue;
+    }
+
+    const ledgerFinding: LedgerFinding = {
+      fingerprint: finding.fingerprint,
+      file: finding.file,
+      category: finding.category,
+      severity: finding.severity,
+      status: finding.severity === "Pre-existing" ? "deferred" : "open",
+      first_seen_round: work.round,
+      last_seen_round: work.round,
+      fix_attempts: 0,
+      followup_replies: 0,
+      line_start: finding.lineStart,
+      line_end: finding.lineEnd,
+      root_cause_class: truncateText(finding.rootCauseClass, 120),
+      anchor_hash: finding.anchorHash,
+      summary: truncateText(finding.evidence, 500),
+    };
+    if (finding.suggestedFix !== undefined) {
+      ledgerFinding.suggestion_summary = truncateText(
+        finding.suggestedFix,
+        500,
+      );
+    }
+    if (finding.allInstances.length > 0) {
+      ledgerFinding.instances = finding.allInstances.slice(0, 20);
+    }
+    if (finding.severity === "Pre-existing") {
+      ledgerFinding.deferred_reason = "pre_existing";
+    }
+    work.ledger.findings.push(ledgerFinding);
+    existingByFingerprint.set(ledgerFinding.fingerprint, ledgerFinding);
+    if (finding.severity !== "Pre-existing") {
+      newFindings.push(finding);
+    }
+  }
+
+  work.ledger.totals.suppressed_repeats += suppressed;
+  work.newFindings = newFindings;
+  work.preExistingCount = preExistingCount;
+  return work;
+}
+
+/** Stage 5 (Ticket 3 fills the full gate): defer findings outside the delta. */
+export function applyAnchorGate(work: ReduceWork): ReduceWork {
+  const kept: Finding[] = [];
+  for (const finding of work.newFindings) {
+    const ledgerFinding = work.ledger.findings.find(
+      (entry) => entry.fingerprint === finding.fingerprint,
+    );
+    if (!ledgerFinding || ledgerFinding.status !== "open") continue;
+    const result = evaluateAnchorGate(finding, work.input.fixDiff, work.round);
+    if (result.allowed) {
+      kept.push(finding);
+    } else {
+      ledgerFinding.status = "deferred";
+      ledgerFinding.deferred_reason =
+        result.reason === "out_of_delta" ? "out_of_delta" : "excluded";
+      work.ledger.totals.out_of_delta_suppressed += 1;
+    }
+  }
+  work.newFindings = kept;
+  return work;
+}
+
+/** Stage 6 (Ticket 3): aggregate same root-cause class findings. */
+export function aggregateSameClassInstances(work: ReduceWork): ReduceWork {
+  return work;
+}
+
+/** Stage 7 (Ticket 6): excluded globs, effective nit cap, severity relaxations. */
+export function applyReviewRulesFilters(work: ReduceWork): ReduceWork {
+  return work;
+}
+
+/** Stage 8 (Ticket 1): cap displayed nits and count Pre-existing only. */
+export function truncateNitsAndPreExisting(work: ReduceWork): ReduceWork {
+  const nitCap = work.input.rules?.nitCap ?? work.input.config.maxNits;
+  const nits = work.newFindings
+    .filter((finding) => finding.severity === "Nit")
+    .sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        a.lineStart - b.lineStart ||
+        a.fingerprint.localeCompare(b.fingerprint),
+    );
+  work.shownNits = nitCap > 0 ? nits.slice(0, nitCap) : [];
+  return work;
+}
+
+/** Stage 9 (Ticket 2/3): oscillation detection. */
+export function applyOscillationDetection(work: ReduceWork): ReduceWork {
+  return applyOscillationDetectionStage(work);
+}
+
+/** Stage 10 (Ticket 1): advance the round, hashes and status. */
+export function finalizeRoundAndStatus(work: ReduceWork): ReduceWork {
+  const { pr, gate, config, rules } = work.input;
+  work.ledger.round = work.round;
+  work.ledger.last_reviewed_head_sha = pr.headSha;
+  work.ledger.last_reviewed_change_hash =
+    gate.changeHash || work.input.fullDiff?.changeHash || null;
+  work.ledger.review_rules_sha =
+    rules?.rulesSha ?? work.ledger.review_rules_sha;
+  work.ledger.updated_at = new Date().toISOString();
+
+  const openImportant = countOpenImportant(work.ledger);
+  if (openImportant > 0) {
+    work.ledger.status =
+      work.round >= config.maxRounds ? "escalated" : "active";
+    if (work.ledger.status === "escalated") {
+      work.ledger.reason = "Round cap reached with open Important findings.";
+    }
+  } else {
+    work.ledger.status = "converged";
+  }
+
+  const trimmed = trimLedgerForStorage(work.ledger);
+  work.ledger = trimmed.ledger;
+  if (trimmed.warning) work.warnings.push(trimmed.warning);
+  return work;
+}
+
+function inlineAnchorFor(
+  finding: Finding,
+  diff: DiffIndex | null,
+): {
+  path: string;
+  line: number;
+  startLine?: number;
+  side: "RIGHT" | "LEFT";
+} | null {
+  if (!diff) return null;
+  if (isLineInHunks(diff, finding.file, finding.lineStart)) {
+    if (
+      finding.lineEnd > finding.lineStart &&
+      isLineInHunks(diff, finding.file, finding.lineEnd)
+    ) {
+      const startHunk = hunkContainingLine(
+        diff,
+        finding.file,
+        finding.lineStart,
+      );
+      const endHunk = hunkContainingLine(diff, finding.file, finding.lineEnd);
+      if (startHunk && startHunk === endHunk) {
+        return {
+          path: finding.file,
+          line: finding.lineEnd,
+          startLine: finding.lineStart,
+          side: "RIGHT",
+        };
+      }
+    }
+    return { path: finding.file, line: finding.lineStart, side: "RIGHT" };
+  }
+  const enabling = finding.enablingDiffLine;
+  if (enabling) {
+    if (
+      enabling.side === "RIGHT" &&
+      isAddedRightLine(diff, enabling.file, enabling.line)
+    ) {
+      return { path: enabling.file, line: enabling.line, side: "RIGHT" };
+    }
+    if (
+      enabling.side === "LEFT" &&
+      isRemovedLeftLine(diff, enabling.file, enabling.line)
+    ) {
+      return { path: enabling.file, line: enabling.line, side: "LEFT" };
+    }
+  }
+  return null;
+}
+
+/** Stage 11 (Ticket 1): build deterministic GitHub actions and the sticky body. */
+export function planActions(work: ReduceWork): ReduceWork {
+  const { pr, config } = work.input;
+  const { ledger } = work;
+  const diff = work.input.fullDiff ?? work.input.fixDiff;
+  const openImportant = ledger.findings
+    .filter(
+      (finding) =>
+        finding.severity === "Important" && finding.status === "open",
+    )
+    .sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        (a.line_start ?? 1) - (b.line_start ?? 1) ||
+        a.fingerprint.localeCompare(b.fingerprint),
+    );
+
+  const actions: PlannedAction[] = [];
+
+  if (config.postInline) {
+    const comments: Array<{
+      path: string;
+      line: number;
+      startLine?: number;
+      side: "RIGHT" | "LEFT";
+      body: string;
+      fingerprint: string;
+    }> = [];
+    const newImportant = work.newFindings
+      .filter((finding) => finding.severity === "Important")
+      .sort(
+        (a, b) =>
+          a.file.localeCompare(b.file) ||
+          a.lineStart - b.lineStart ||
+          a.fingerprint.localeCompare(b.fingerprint),
+      );
+    for (const finding of newImportant) {
+      const ledgerFinding = ledger.findings.find(
+        (entry) => entry.fingerprint === finding.fingerprint,
+      );
+      if (!ledgerFinding || ledgerFinding.status !== "open") continue;
+      const anchor = inlineAnchorFor(finding, diff);
+      if (!anchor) continue;
+      const body = formatInlineComment(finding, {
+        headSha: pr.headSha,
+        owner: pr.owner,
+        repo: pr.repo,
+        instances: mergeInstanceLists(finding.allInstances),
+        existingFingerprints: new Set(
+          ledger.findings.map((entry) => entry.fingerprint),
+        ),
+      });
+      const comment: {
+        path: string;
+        line: number;
+        startLine?: number;
+        side: "RIGHT" | "LEFT";
+        body: string;
+        fingerprint: string;
+      } = {
+        path: anchor.path,
+        line: anchor.line,
+        side: anchor.side,
+        body,
+        fingerprint: finding.fingerprint,
+      };
+      if (anchor.startLine !== undefined) comment.startLine = anchor.startLine;
+      comments.push(comment);
+    }
+    if (comments.length > 0) {
+      actions.push({
+        type: "create-review",
+        commitId: pr.headSha,
+        comments,
+      });
+    }
+  }
+
+  const provisionalDisposition = dispositionsFor(work, "review");
+  let escalation: EscalationSummary | undefined;
+  if (ledger.status === "escalated") {
+    escalation = {
+      openImportant,
+      roundsTried: [
+        {
+          round: work.round,
+          outcome: `${openImportant.length} open Important`,
+        },
+      ],
+      maxRounds: config.maxRounds,
+    };
+  }
+
+  const stickyBody = formatStickyComment({
+    ledger,
+    round: ledger.round,
+    verdict: provisionalDisposition.verdict,
+    shownImportant: openImportant.map((finding) => ({
+      file: finding.file,
+      lineStart: finding.line_start ?? 1,
+      category: finding.category,
+      summary: finding.summary ?? "",
+    })),
+    nits: work.shownNits.map((finding) => ({
+      file: finding.file,
+      lineStart: finding.lineStart,
+      summary: `${finding.evidence.split("\n")[0] ?? ""}`,
+    })),
+    preExistingCount: work.preExistingCount,
+    suppressed: {
+      repeats: ledger.totals.suppressed_repeats,
+      outOfDelta: ledger.totals.out_of_delta_suppressed,
+    },
+    escalation,
+    ruleNotes: work.input.rules?.rejectedRelaxations.length
+      ? work.input.rules.rejectedRelaxations
+      : undefined,
+    headSha: pr.headSha,
+  });
+
+  actions.push({
+    type: "upsert-sticky",
+    marker: STICKY_MARKER,
+    body: stickyBody,
+    ledger,
+  });
+
+  work.actions = actions;
+  return work;
+}
+
+/** Stage 12: single verdict/exit implementation. */
+export function computeDisposition(work: ReduceWork): ReduceWork {
+  work.disposition = dispositionsFor(
+    work,
+    work.ledger.status === "escalated" ? "escalated" : "review",
+  );
+  return work;
+}
