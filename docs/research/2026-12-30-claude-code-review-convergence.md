@@ -176,7 +176,7 @@ Report at most five Nits per review.
 
 3. **给 reviewer 注入“禁止重报”上下文，但留出修复失败的例外口**（`llm.py` 逐字 prompt，`prev_section`）：
 
-   > `PREVIOUS FINDINGS (already surfaced to the developer earlier this turn — DO NOT re-flag):`
+   > `PREVIOUS FINDINGS (already surfaced to the developer earlier this turn — DO NOT re-flag):`  
    > `The exact findings below were already shown to the developer, who has either fixed them or acknowledged them as not applicable. DO NOT report any finding whose (filePath, category) pair matches an entry below — it was already handled. The vulnerableCode may differ slightly from what you see now (diff context lines shift between fires) — match on file + category, not exact code bytes. ONLY re-flag a (filePath, category) from this list if the code at that location was CHANGED since the prior review and the change is an incomplete fix or introduces a new issue.`
 
    注意设计逻辑：模型被告知哪些条目是它上一轮已经报过的（`prompted` 集合），因此**如果它再次报同一个 `(filePath, category)`，就代表“上一次修得不对/没修好”**，这种重报是有意保留的信号；代码层只过滤掉它没被告知的并发 race delta（`_dedup_against_state` 中 `race_delta = seen_now - prompted`）。
@@ -220,15 +220,15 @@ Report at most five Nits per review.
 4. **对抗式证伪 prompt 原文（`security-guidance` `review_api.py` 的 `build_refute_prompt`）**——这是比“打个置信度分”更可靠的过滤器：
 
    > `"Now adversarially try to DISPROVE each one. ... REFUTE if ..."`（要求先找 attacker 与 victim）
-   > `"off_diff" candidates require STRICTER evidence: you must identify the specific +/- line in the diff that ENABLES the off-diff sink (a removed guard, a new caller, a changed argument feeding it). If you cannot name that enabling diff line, REFUTE the off_diff candidate.`
-   > `"- PRE-EXISTING: the cited vulnerableCode does NOT appear on any + line in the DIFF block above — it is unchanged context in a touched file. The diff did not introduce it."`
+   > `"off_diff" candidates require STRICTER evidence: you must identify the specific +/- line in the diff that ENABLES the off-diff sink (a removed guard, a new caller, a changed argument feeding it). If you cannot name that enabling diff line, REFUTE the off_diff candidate.`  
+   > `"- PRE-EXISTING: the cited vulnerableCode does NOT appear on any + line in the DIFF block above — it is unchanged context in a touched file. The diff did not introduce it."`  
    > `"- A sanitizer/validator/authz check prevents the described exploit. A comment that only says it happens elsewhere is not evidence."`
 
    另一个重要经验：官方代码注释解释为什么**不在证伪前就把 medium 候选滤掉**——“keep medium-severity candidates through self-refute — that pass is the real precision gate … Filtering to high/critical before refute drops most real findings; the eval-validated config keeps mediums through to the final output.” 即**召回阶段宽进，证伪阶段严出**，而不是靠调高召回 prompt 的阈值。
 
 5. **Prompt 层禁止“先修一轮找新问题，再修一轮又找新问题”的无界循环**：
    官方 12 月博客给 pre-PR 双 agent review 的 prompt 最后直接写死 **“One round is enough.”**（[2026-12-16](https://claude.dev/blog/rethinking-claude-code-best-practices/)）：
-   > `Before you open the PR, give one subagent the task and the diff, and have it report everything it finds using the REVIEW.md on our default branch. Then have one more check those findings against the code.`
+   > `Before you open the PR, give one subagent the task and the diff, and have it report everything it finds using the REVIEW.md on our default branch. Then have one more check those findings against the code.`  
    > `Fix the ones that hold up, and list the rest in the PR with the reason. One round is enough.`
 
 ---
@@ -350,6 +350,7 @@ False positive 列表（Steps 4、5 共用）：
 
 1. **Christian Richter —《Why my Claude Code review loop didn't converge》（2026-11-11）**
    URL：https://www.crichter.io/blog/claude-code-review-loop/
+
    - **发现**：他已经从第 2 轮起只给 reviewer 看最后一个 fix commit、把被拒绝/遗留的 finding 放进 `"Not findings"` 传给下一轮，并设了代码强制的 5 轮硬上限，**循环仍然顶到上限**。原因就是 **diff-only re-review 专门盯着 fixer 刚改的新代码看，而 reviewer 永远能在新写的代码里找出更偏门的边界情况**（例如正则匹配 UUID 格式：第 2 轮加了 hyphen 正则 → 第 3 轮说 Postgres 还支持无连字符和大括号 → 第 4 轮说 pydantic 规则不同 → 第 5 轮又绕回来）。他的结论：“A round that pushes nothing leaves the next reviewer nothing to look at, and the loop ends.”（不 push 新 commit，下一轮就没有新 diff 可看，循环自然终止。）
    - **有效解法（fixer prompt 改为“先复现，再按是否违反成文规则分类”）**，逐字分类标准：
      - `fix`：**“it breaks something written down”**：任务 spec/决策、仓库 requirement/acceptance 项、`CLAUDE.md`、已有 check、PR 自己声称的行为、或与代码矛盾的注释/文档（仅措辞更好不算 fix）。
@@ -360,11 +361,13 @@ False positive 列表（Steps 4、5 共用）：
 
 2. **Nethan Bagasbas —《Stopping Autonomous Code Review Loops with Delta-Only Fix Verification》（2026-12-17）**
    URL：https://nethangabrielb.dev/notes/stopping-ai-review-loops/
+
    - **核心洞见**：Reviewer 1（open-ended discovery）跑完后，Pass 2 不应该再跑一次“reviewer”，而应该改成**封闭集合的 Fix Verifier（closed-set fix verifier）**，拓扑固定为 `Review 1 (medium) -> Repair (high) -> Verify (low, 1x) -> Stop`，结构上就不可能循环。
    - 六个约束：① 只喂给 Pass 2 `repair.diff`（repair 前后的 git tree diff）和 Review 1 的 verdict，不给完整 PR diff；② Pass 2 用更低的 thinking budget（`low`），防止模型在小 diff 上过度脑补边界 case；③ 打破 reviewer persona，只输出封闭 checklist（对每个原 blocker 标 `RESOLVED` / `UNRESOLVED` 并引用代码原文），最终给单一状态 `PASS | FAIL | BLOCKED`，默认偏向 PASS（precision over recall）；④ 可测的行为 bug 要求 repair 同时写回归测试（先跑确定性测试，再让 LLM 看）；⑤ **机械 anchor gate**：用 Python 解析 `repair.diff` 的 hunks 和原 finding 行号（含行号偏移），不在范围内的 `FAIL` 直接丢弃，杜绝越界 nit 搭便车；⑥ 新 gate 先 `advisory`（只记录不阻塞）跑一段时间量 precision 后再转 blocking。
 
 3. **Taoufiq Lotfi —《Ending the Infinite AI Code Review Loop》（DEV Community, 2026-12-17）**
    URL：https://dev.to/taoufiqlotfi/ending-the-infinite-ai-code-review-loop-1nb4
+
    - 强调四点：finding 未经独立模型尝试证伪前不修；拒绝 scope creep；**专门检测 A→B→A 震荡**（verifier 能看到该文件之前的 fix 记录，如果一个新 finding 要求把之前 fix 撤回去，则作为 loop 驳回；只有真正由 fix 引入的 regression 才继续修）；**收敛判定放在脚本（bash/jq）里而不是 prose prompt 里**——“Agents kept getting the same calls wrong when the rules were only written down.” 到达 cap 的块如实标记报告（是否阻塞取决于策略），而不是无限重跑。
 
 4. **Robin Lorenz —《Do Claude Code Review Rounds Actually Converge?》（2026-08-30）**
@@ -419,11 +422,13 @@ False positive 列表（Steps 4、5 共用）：
 不要把整个多轮收敛交给一个 agent 会话内部跑到底（`Ralph loop` 式无限循环在 review 场景已被证明会 50 轮不收敛）。推荐用 **GitHub Actions workflow + 一个轻量编排脚本（或后置 Node/Python step）** 持有跨 run 状态：
 
 1. **跨 run 持久化 Review Ledger（JSON）**：
+
    - 存在 PR 的 sticky comment 里（`use_sticky_comment: true` 或自建独立 bot comment，外层用 HTML 注释包裹如 `<!-- review-ledger-v1: {...} -->`），并同时在 GitHub Step Summary / artifact 输出一份。
    - 字段建议：`round`（已完成的自动 review 轮次）、`last_reviewed_head_sha`、`previous_reviewed_diff_hash`（或上一轮 PR 全量 diff 的 hash，用于识别纯 merge/rebase）、`findings: [{ id, fingerprint, file, category, severity, status(open|fixed|dismissed|deferred), first_seen_round, fix_attempts, thread_id, last_reply_handled }]`、`suppressed_classes`（指向 `REVIEW.md` 版本 SHA）。
    - **`fingerprint` 设计**：用规范化后的 `(path, category/root_cause_tag, enclosing_symbol_or_normalized_code_anchor)` 哈希；**不要单独用行号或整段 `vulnerableCode` 字节**（行号随编辑漂移，`security-guidance` 源码已验证）。同时把原始 `file:line` 存下来给 GitHub 定位用。
 
 2. **触发与跳过（消灭无效轮次）**：
+
    - `pull_request` 事件：`[opened, ready_for_review, reopened, synchronize]`，默认跳过 `draft` 和 `closed`（用 job `if:` 判断，或让第一步确定性检查跳过；注意 required check 若被 `if` 跳过在 GitHub 算 passing，要在文档/设计中说明）。
    - **Push 触发的 `synchronize` 默认只走 delta re-review（第 2、3 轮）**，且满足以下任一条件直接沿用上次 check 结论（neutral/pass），不启动 Claude：
      - 当前 `head_sha == last_reviewed_head_sha`（重跑同一 commit）；
