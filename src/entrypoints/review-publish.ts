@@ -1,0 +1,76 @@
+import * as core from "@actions/core";
+import { appendFile } from "node:fs/promises";
+import { OctokitGitHubAdapter } from "../review/adapters/octokit-github";
+import { StateFileStore } from "../review/adapters/state-file";
+import { emptyLedger } from "../review/ledger";
+import { runPublishReview } from "../review/publish-review";
+import { stateDirFromEnv } from "../review/state";
+
+function fallbackLedger(): string {
+  return JSON.stringify(emptyLedger());
+}
+
+async function main(): Promise<void> {
+  const env = process.env;
+  const store = new StateFileStore(stateDirFromEnv(env));
+  const preState = await store.read().catch(() => null);
+  const [envOwner = "", envRepo = ""] = (env.GITHUB_REPOSITORY ?? "").split(
+    "/",
+  );
+  const github = new OctokitGitHubAdapter({
+    token: env.GITHUB_TOKEN || "",
+    owner: preState?.pr.owner ?? envOwner,
+    repo: preState?.pr.repo ?? envRepo,
+    pullNumber: preState?.pr.pullNumber ?? 0,
+  });
+
+  let exitCode: 0 | 1 = 0;
+  let outputs = {
+    review_verdict: "error",
+    review_round: "0",
+    review_important_count: "0",
+    review_nit_count: "0",
+    review_suppressed_count: "0",
+    review_ledger: fallbackLedger(),
+  };
+  let summary = "";
+
+  try {
+    const result = await runPublishReview({
+      github,
+      store,
+      env,
+      clock: { now: () => new Date().toISOString() },
+      log: (message) => core.info(message),
+    });
+    outputs = result.outputs;
+    exitCode = result.exitCode;
+    summary = result.summary;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    core.warning(`Review publishing failed unexpectedly: ${message}`);
+    exitCode = env.REVIEW_MODE === "enforce" ? 1 : 0;
+    summary = `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${message.slice(0, 500)}`;
+  }
+
+  core.setOutput("review_verdict", outputs.review_verdict);
+  core.setOutput("review_round", outputs.review_round);
+  core.setOutput("review_important_count", outputs.review_important_count);
+  core.setOutput("review_nit_count", outputs.review_nit_count);
+  core.setOutput("review_suppressed_count", outputs.review_suppressed_count);
+  core.setOutput("review_ledger", outputs.review_ledger);
+
+  if (summary && env.GITHUB_STEP_SUMMARY) {
+    try {
+      await appendFile(env.GITHUB_STEP_SUMMARY, `${summary}\n`, "utf8");
+    } catch (error) {
+      core.warning(`Could not write step summary: ${String(error)}`);
+    }
+  }
+
+  process.exit(exitCode);
+}
+
+if (import.meta.main) {
+  await main();
+}
