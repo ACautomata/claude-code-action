@@ -1,0 +1,69 @@
+# Manual review commands for automated code review.
+#
+# Copy this file to .github/workflows/code-review-commands.yml in your
+# repository and add an ANTHROPIC_API_KEY secret (or another provider; see
+# docs/code-review.md).
+#
+# Top-level pull request comments written by a user with write, maintain, or
+# admin permission can run:
+#
+#   @claude review          one full review; does not change the subscription
+#                           label; resets the round budget after escalation
+#   @claude review always   add the subscription label and review once
+#   @claude review stop     remove the subscription label and stop auto review
+#
+# Non-PR comments, non-command comments, bot authors, and comments from users
+# without permission are skipped inside the action (verdict: skipped, exit 0),
+# not handled by tag mode. Inline review comments and review bodies are ignored.
+# See docs/code-review.md for command parsing and permission details.
+
+name: Claude Review Commands
+
+on:
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: claude-review-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  review-command:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # checkout and read REVIEW.md from the base/default branch
+      pull-requests: write # inline review comments and resolving own threads
+      issues: write # sticky summary comment and subscription label
+      id-token: write # OIDC exchange for the default GitHub App token
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Claude Code Review Command
+        id: review
+        uses: ACautomata/claude-code-action@v2
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          review: true
+          review_mode: observe
+
+          # Optional: match a custom trigger phrase (default: @claude) used for
+          # both commands here and any non-review workflows in the repository.
+          # trigger_phrase: "@claude"
+
+          # Optional review tuning (defaults shown):
+          # review_max_rounds: "3"
+          # review_max_nits: "5"
+          # review_post_inline: "true"
+          # review_subscription_label: "claude-review:auto"
+          # review_max_turns: "30"
+          # review_max_budget_usd: ""
+
+          # --permission-mode auto is required. Review mode keeps --model and
+          # --fallback-model from claude_args and enforces its own read-only
+          # tools, JSON schema, and limits.
+          claude_args: |
+            --permission-mode auto
+            --model claude-opus-4-6

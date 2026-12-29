@@ -1,0 +1,77 @@
+# Automated, convergent pull request review.
+#
+# Copy this file to .github/workflows/code-review.yml in your repository and add
+# an ANTHROPIC_API_KEY secret (or configure Bedrock, Vertex, Foundry, or workload
+# identity federation; see docs/code-review.md).
+#
+# This workflow reviews each pull request when it opens, becomes ready for
+# review, or receives a new push. Draft PRs, unchanged diffs, and pushes without
+# the subscription label are skipped inside the action with a successful run,
+# so the job can be used as a required status check without workflow-level `if`
+# filters. See docs/code-review.md for the full guide.
+
+name: Automated Code Review
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, synchronize]
+
+# Keep one review per pull request and never cancel one in progress: the action
+# records its Review Ledger in the pull request's sticky summary comment.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  code-review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # checkout and read REVIEW.md from the base/default branch
+      pull-requests: write # inline review comments and resolving own threads
+      issues: write # sticky summary comment and subscription label
+      id-token: write # OIDC exchange for the default GitHub App token
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          # Full history lets git compute the merge base and incremental diffs
+          # locally. The action falls back to the GitHub API if needed.
+          fetch-depth: 0
+
+      - name: Claude Code Review
+        id: review
+        uses: ACautomata/claude-code-action@v2
+        with:
+          # Authentication for Claude. Alternatives:
+          #   claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          #   use_bedrock / use_vertex / use_foundry + OIDC workload identity
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+
+          # Turn on the automated review mode. Without review: true this action
+          # keeps its normal tag/agent behavior.
+          review: true
+
+          # observe (default) only reports; enforce fails the job while
+          # Important findings remain open. Fatal config errors fail both modes.
+          review_mode: observe
+
+          # Optional review tuning (defaults shown):
+          # review_max_rounds: "3"
+          # review_max_nits: "5" # "0" hides Nits from the summary
+          # review_post_inline: "true" # set "false" for summary-only comments
+          # review_subscription_label: "claude-review:auto"
+          # review_max_turns: "30"
+          # review_max_budget_usd: "" # e.g. "2.5" caps cost per run
+
+          # Branch protection note: if "Require conversation resolution before
+          # merging" is enabled and review_post_inline is true, unresolved
+          # Important threads block merging even in observe mode. Turn that
+          # requirement off for advisory-only use, or set review_post_inline:
+          # false and list findings only in the sticky summary comment.
+
+          # --permission-mode auto is required. Review mode keeps --model and
+          # --fallback-model from claude_args, strips any permission-widening
+          # flags, and appends its own read-only tools, JSON schema, and limits.
+          claude_args: |
+            --permission-mode auto
+            --model claude-opus-4-6
