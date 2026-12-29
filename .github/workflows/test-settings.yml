@@ -92,7 +92,8 @@ jobs:
         uses: ./base-action
         with:
           prompt: |
-            Run the command `echo $HOME` to check the home directory path
+            Run the command `echo $HOME` with the Bash tool to check the home directory path.
+            Attempt the tool call even if a permission rule mentions it, then report what happens.
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_args: "--permission-mode auto"
           settings: |
@@ -194,7 +195,8 @@ jobs:
         uses: ./base-action
         with:
           prompt: |
-            Run the command `echo $HOME` to check the home directory path
+            Run the command `echo $HOME` with the Bash tool to check the home directory path.
+            Attempt the tool call even if a permission rule mentions it, then report what happens.
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_args: "--permission-mode auto"
           settings: "test-settings.json"
