@@ -1,0 +1,255 @@
+import { describe, expect, test } from "bun:test";
+import { YAML } from "bun";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = join(import.meta.dir, "../..");
+const metadataText = readFileSync(join(root, "action.yml"), "utf8");
+const metadata = YAML.parse(metadataText) as {
+  inputs: Record<string, { default?: string; required?: boolean }>;
+  outputs: Record<string, { value: string }>;
+  runs: { steps: Array<Record<string, any>> };
+};
+const steps: Array<Record<string, any>> = metadata.runs.steps;
+
+function stepByName(name: string): Record<string, any> {
+  const step = steps.find((entry) => entry.name === name);
+  if (!step) throw new Error(`missing step ${name}`);
+  return step;
+}
+
+function indexOfStep(name: string): number {
+  return steps.findIndex((entry) => entry.name === name);
+}
+
+/** Evaluate the `cond && a || b` expressions used by action.yml. */
+function evalTernary(
+  expr: string,
+  review: boolean,
+  values: Record<string, string>,
+): string {
+  const match = expr.match(
+    /^\$\{\{\s*(.+?)\s*&&\s*(.+?)\s*\|\|\s*(.+?)\s*\}\}$/,
+  );
+  if (!match) throw new Error(`unexpected expression: ${expr}`);
+  const condition = match[1]!;
+  const a = match[2]!;
+  const b = match[3]!;
+  const condValue =
+    condition === "inputs.review == 'true'"
+      ? review
+      : condition === "inputs.review != 'true'"
+        ? !review
+        : (() => {
+            throw new Error(`unexpected condition ${condition}`);
+          })();
+  const evalOperand = (operand: string): string => {
+    const literal = operand.match(/^'(.*)'$/s);
+    if (literal) return literal[1]!;
+    const input = operand.match(/^inputs\.(.+)$/);
+    if (input) return values[`inputs.${input[1]!}`] ?? "";
+    const stepOutput = operand.match(/^steps\.(.+)\.outputs\.(.+)$/);
+    if (stepOutput) return values[`${stepOutput[1]}.${stepOutput[2]}`] ?? "";
+    throw new Error(`unexpected operand ${operand}`);
+  };
+  const left = condValue ? evalOperand(a) : false;
+  if (left) return String(left);
+  return evalOperand(b);
+}
+
+describe("review action wiring", () => {
+  test("declares all eight review inputs with defaults and no collisions", () => {
+    const expected: Record<string, string> = {
+      review: "false",
+      review_mode: "observe",
+      review_max_rounds: "3",
+      review_max_nits: "5",
+      review_post_inline: "true",
+      review_subscription_label: "claude-review:auto",
+      review_max_turns: "30",
+      review_max_budget_usd: "",
+    };
+    for (const [name, defaultValue] of Object.entries(expected)) {
+      const input = metadata.inputs[name];
+      expect(input).toBeDefined();
+      expect(input!.required).toBe(false);
+      expect(input!.default).toBe(defaultValue);
+    }
+    const reviewInputs = Object.keys(metadata.inputs).filter((name) =>
+      name.startsWith("review"),
+    );
+    expect(reviewInputs.sort()).toEqual(Object.keys(expected).sort());
+  });
+
+  test("declares all six review outputs pointing at the publish step", () => {
+    for (const name of [
+      "review_verdict",
+      "review_round",
+      "review_important_count",
+      "review_nit_count",
+      "review_suppressed_count",
+      "review_ledger",
+    ]) {
+      expect(metadata.outputs[name]?.value).toBe(
+        `\${{ steps.review-publish.outputs.${name} }}`,
+      );
+    }
+  });
+
+  test("orders prepare before run and publish before cleanup and token revocation", () => {
+    expect(indexOfStep("Prepare Claude review")).toBeGreaterThan(-1);
+    expect(indexOfStep("Prepare Claude review")).toBeLessThan(
+      indexOfStep("Run Claude Code Action"),
+    );
+    expect(indexOfStep("Run Claude Code Action")).toBeLessThan(
+      indexOfStep("Re-prepend system bin dirs to PATH"),
+    );
+    expect(indexOfStep("Re-prepend system bin dirs to PATH")).toBeLessThan(
+      indexOfStep("Publish Claude review"),
+    );
+    expect(indexOfStep("Publish Claude review")).toBeLessThan(
+      indexOfStep("Cleanup SSH signing key"),
+    );
+    expect(indexOfStep("Publish Claude review")).toBeLessThan(
+      indexOfStep("Remove the session's git credentials"),
+    );
+    expect(indexOfStep("Publish Claude review")).toBeLessThan(
+      indexOfStep("Revoke app token"),
+    );
+  });
+
+  test("prepare step is gated on review=true and runs the prepare entrypoint", () => {
+    const prepare = stepByName("Prepare Claude review");
+    expect(prepare.id).toBe("review-prepare");
+    expect(String(prepare.if)).toContain("inputs.review == 'true'");
+    expect(String(prepare["continue-on-error"])).toContain(
+      "inputs.review == 'true'",
+    );
+    expect(String(prepare.run)).toContain("exec bun --no-env-file");
+    expect(String(prepare.run)).toContain("src/entrypoints/review-prepare.ts");
+    expect(String(prepare.run)).not.toContain("${{");
+    expect(prepare.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe("0");
+    for (const name of [
+      "REVIEW_MODE",
+      "REVIEW_MAX_ROUNDS",
+      "REVIEW_MAX_NITS",
+      "REVIEW_POST_INLINE",
+      "REVIEW_SUBSCRIPTION_LABEL",
+      "REVIEW_MAX_TURNS",
+      "REVIEW_MAX_BUDGET_USD",
+      "USER_CLAUDE_ARGS",
+      "REVIEW_STATE_DIR",
+    ]) {
+      expect(prepare.env[name]).toBeDefined();
+    }
+    expect(String(prepare.env.REVIEW_STATE_DIR)).toContain("runner.temp");
+    for (const key of [
+      "GITHUB_TOKEN",
+      "BASE_BRANCH",
+      "ALLOWED_BOTS",
+      "ALLOW_FORK_PRS",
+      "TRIGGER_PHRASE",
+    ]) {
+      expect(String(prepare.env[key])).toContain("inputs.");
+    }
+  });
+
+  test("run step is skipped when prepare says should_run=false and keeps non-review behavior", () => {
+    const run = stepByName("Run Claude Code Action");
+    expect(run.id).toBe("run");
+    expect(String(run.if)).toContain(
+      "inputs.review != 'true' || steps.review-prepare.outputs.should_run == 'true'",
+    );
+    expect(String(run["continue-on-error"])).toContain(
+      "inputs.review == 'true'",
+    );
+
+    const values: Record<string, string> = {
+      "inputs.prompt": "user prompt",
+      "inputs.claude_args": "--model user-model",
+      "inputs.use_commit_signing": "true",
+      "inputs.ssh_signing_key": "SECRET KEY",
+      "inputs.classify_inline_comments": "true",
+      "inputs.use_sticky_comment": "true",
+      "inputs.track_progress": "true",
+      "inputs.include_fix_links": "true",
+      "review-prepare.prompt": "review prompt",
+      "review-prepare.claude_args": "--permission-mode auto",
+    };
+    const mapping: Array<[string, string]> = [
+      ["PROMPT", "prompt"],
+      ["CLAUDE_ARGS", "claude_args"],
+      ["USE_COMMIT_SIGNING", "use_commit_signing"],
+      ["SSH_SIGNING_KEY", "ssh_signing_key"],
+      ["CLASSIFY_INLINE_COMMENTS", "classify_inline_comments"],
+      ["USE_STICKY_COMMENT", "use_sticky_comment"],
+      ["TRACK_PROGRESS", "track_progress"],
+      ["INCLUDE_FIX_LINKS", "include_fix_links"],
+    ];
+
+    for (const [envName, inputName] of mapping) {
+      const expr = String(run.env[envName]);
+      const nonReview = evalTernary(expr, false, {
+        ...values,
+        [`inputs.${inputName}`]: values[`inputs.${inputName}`] ?? "",
+      });
+      expect(nonReview).toBe(values[`inputs.${inputName}`] ?? "");
+    }
+
+    expect(evalTernary(String(run.env.PROMPT), true, values)).toBe(
+      "review prompt",
+    );
+    expect(evalTernary(String(run.env.CLAUDE_ARGS), true, values)).toBe(
+      "--permission-mode auto",
+    );
+    for (const name of [
+      "USE_COMMIT_SIGNING",
+      "CLASSIFY_INLINE_COMMENTS",
+      "USE_STICKY_COMMENT",
+      "TRACK_PROGRESS",
+      "INCLUDE_FIX_LINKS",
+    ]) {
+      expect(evalTernary(String(run.env[name]), true, values)).toBe("false");
+    }
+    expect(evalTernary(String(run.env.SSH_SIGNING_KEY), true, values)).toBe("");
+  });
+
+  test("publish step runs always() in review mode before token revocation and keeps secrets out", () => {
+    const publish = stepByName("Publish Claude review");
+    expect(publish.id).toBe("review-publish");
+    expect(String(publish.if)).toContain("always()");
+    expect(String(publish.if)).toContain("inputs.review == 'true'");
+    expect(publish["continue-on-error"]).toBeUndefined();
+    expect(String(publish.env.GITHUB_TOKEN)).toContain(
+      "steps.run.outputs.github_token",
+    );
+    expect(String(publish.env.GITHUB_TOKEN)).toContain("github.token");
+    expect(String(publish.env.STRUCTURED_OUTPUT)).toBe(
+      "${{ steps.run.outputs.structured_output }}",
+    );
+    expect(String(publish.env.REVIEW_RUN_CONCLUSION)).toBe(
+      "${{ steps.run.outputs.conclusion }}",
+    );
+    expect(String(publish.env.REVIEW_MODE)).toContain(
+      "steps.review-prepare.outputs.review_mode || 'observe'",
+    );
+    expect(publish.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe("0");
+    expect(String(publish.run)).toContain("src/entrypoints/review-publish.ts");
+    expect(String(publish.run)).not.toContain("${{");
+
+    const body = String(publish.run) + JSON.stringify(publish.env);
+    expect(body).not.toMatch(/ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN/);
+    expect(body).not.toContain("/installation/token");
+    expect(body).not.toContain("DELETE");
+    expect(JSON.stringify(publish.env)).not.toMatch(/inputs\./);
+    expect(JSON.stringify(publish.env)).not.toMatch(/env\./);
+  });
+
+  test("no step puts GitHub expressions inside a run script", () => {
+    for (const step of steps) {
+      if (typeof step.run === "string") {
+        expect(step.run).not.toContain("${{");
+      }
+    }
+  });
+});

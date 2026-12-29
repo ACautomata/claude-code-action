@@ -69,10 +69,26 @@ describe("action metadata", () => {
       expect(body).not.toMatch(
         /inputs\.|env\.|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN/,
       );
-      if (body.includes("outputs.github_token")) {
+      if (
+        body.includes("outputs.github_token") &&
+        !step.startsWith("Publish Claude review")
+      ) {
         expect(step).toContain("inputs.github_token == ''");
       }
     }
+
+    // The review publish step must use the run token without being able to
+    // revoke or delete it.
+    const publish = later.find((step) =>
+      step.startsWith("Publish Claude review"),
+    )!;
+    const publishBody = publish.replace(/^      if: .+$/m, "");
+    expect(publishBody).not.toMatch(
+      /inputs\.|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN/,
+    );
+    expect(publish).not.toContain("/installation/token");
+    expect(publish).not.toContain("DELETE");
+    expect(publishBody).toContain("outputs.github_token");
   });
 
   test("should keep restrict_untrusted_prs on by default and pass it to the run step", () => {
@@ -103,7 +119,7 @@ describe("action metadata", () => {
       .split("\n")
       .filter((line) => line.includes("${GITHUB_ACTION_PATH}/src/"));
 
-    expect(commands).toHaveLength(2);
+    expect(commands).toHaveLength(4);
     for (const command of commands) {
       expect(command).toContain(
         ' --no-env-file --config="${GITHUB_ACTION_PATH}/bunfig.toml"' +
@@ -117,7 +133,7 @@ describe("action metadata", () => {
     test("should turn off Bun's transpiler cache for the action's scripts", () => {
       const steps = stepsRunningScripts(path);
 
-      expect(steps).toHaveLength(path === "action.yml" ? 2 : 1);
+      expect(steps).toHaveLength(path === "action.yml" ? 4 : 1);
       for (const step of steps) {
         expect(step).toMatch(
           /^      env:\n(?: {8}.*\n|\n)*? {8}BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"$/m,
@@ -168,5 +184,92 @@ describe("action metadata", () => {
       if (run) scriptIndent = run[1]!.length;
     }
     expect(inScripts).toEqual([]);
+  });
+
+  test("should wire review inputs, outputs, step order and non-review equivalence", () => {
+    const metadata = readMetadata("action.yml");
+
+    for (const [name, defaultValue] of [
+      ["review", "false"],
+      ["review_mode", "observe"],
+      ["review_max_rounds", "3"],
+      ["review_max_nits", "5"],
+      ["review_post_inline", "true"],
+      ["review_subscription_label", "claude-review:auto"],
+      ["review_max_turns", "30"],
+      ["review_max_budget_usd", ""],
+    ]) {
+      const pattern = new RegExp(
+        `^  ${name}:\\n    description: .+\\n    required: false\\n    default: "${defaultValue}"$`,
+        "m",
+      );
+      expect(metadata).toMatch(pattern);
+    }
+
+    for (const name of [
+      "review_verdict",
+      "review_round",
+      "review_important_count",
+      "review_nit_count",
+      "review_suppressed_count",
+      "review_ledger",
+    ]) {
+      expect(metadata).toContain(
+        `    value: \${{ steps.review-publish.outputs.${name} }}`,
+      );
+    }
+
+    const stepNames = metadata
+      .split(/^    - name: /m)
+      .slice(1)
+      .map((step) => step.split("\n")[0]!.trim());
+    const index = (name: string) => stepNames.indexOf(name);
+    expect(index("Prepare Claude review")).toBeGreaterThan(-1);
+    expect(index("Run Claude Code Action")).toBeGreaterThan(
+      index("Prepare Claude review"),
+    );
+    expect(index("Publish Claude review")).toBeGreaterThan(
+      index("Run Claude Code Action"),
+    );
+    expect(index("Publish Claude review")).toBeLessThan(
+      index("Cleanup SSH signing key"),
+    );
+    expect(index("Publish Claude review")).toBeLessThan(
+      index("Remove the session's git credentials"),
+    );
+    expect(index("Publish Claude review")).toBeLessThan(
+      index("Revoke app token"),
+    );
+
+    expect(metadata).toContain(
+      "if: ${{ inputs.review != 'true' || steps.review-prepare.outputs.should_run == 'true' }}",
+    );
+    expect(metadata).toMatch(
+      /^    - name: Run Claude Code Action\n      id: run\n      if: .+\n      continue-on-error: \$\{\{ inputs\.review == 'true' \}\}$/m,
+    );
+
+    // Non-review mode resolves to the original input values.
+    for (const line of [
+      "PROMPT: ${{ inputs.review == 'true' && steps.review-prepare.outputs.prompt || inputs.prompt }}",
+      "CLAUDE_ARGS: ${{ inputs.review == 'true' && steps.review-prepare.outputs.claude_args || inputs.claude_args }}",
+      "USE_COMMIT_SIGNING: ${{ inputs.review == 'true' && 'false' || inputs.use_commit_signing }}",
+      "SSH_SIGNING_KEY: ${{ inputs.review != 'true' && inputs.ssh_signing_key || '' }}",
+      "CLASSIFY_INLINE_COMMENTS: ${{ inputs.review == 'true' && 'false' || inputs.classify_inline_comments }}",
+      "USE_STICKY_COMMENT: ${{ inputs.review == 'true' && 'false' || inputs.use_sticky_comment }}",
+      "TRACK_PROGRESS: ${{ inputs.review == 'true' && 'false' || inputs.track_progress }}",
+      "INCLUDE_FIX_LINKS: ${{ inputs.review == 'true' && 'false' || inputs.include_fix_links }}",
+    ]) {
+      expect(metadata).toContain(line);
+    }
+
+    const publishStep = metadata
+      .split(/^    - name: /m)
+      .find((step) => step.startsWith("Publish Claude review"))!;
+    expect(publishStep).toContain(
+      "STRUCTURED_OUTPUT: ${{ steps.run.outputs.structured_output }}",
+    );
+    expect(publishStep).toContain(
+      "REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || 'observe' }}",
+    );
   });
 });
