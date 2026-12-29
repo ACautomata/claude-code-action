@@ -268,6 +268,10 @@ export function reduceReview(input: ReduceInput): Reduction {
   }
 
   if (!input.gate.shouldRun || input.outcome === null) {
+    const ledger =
+      input.gate.reason === "command-stop"
+        ? preprocessLedgerForCommand(ledgerBefore, input.gate)
+        : ledgerBefore;
     const outcome =
       input.gate.reason === "config-error"
         ? "config-error"
@@ -277,14 +281,14 @@ export function reduceReview(input: ReduceInput): Reduction {
             ? "escalated"
             : "skipped";
     return emptyReduction(
-      ledgerBefore,
+      ledger,
       computeVerdictDisposition({
         mode: input.config.mode,
-        round: input.ledger.round,
-        importantCount: countOpenImportant(input.ledger),
+        round: ledger.round,
+        importantCount: countOpenImportant(ledger),
         nitCount: 0,
-        suppressedCount: suppressedCount(input.ledger),
-        status: input.ledger.status,
+        suppressedCount: suppressedCount(ledger),
+        status: ledger.status,
         outcome,
       }),
     );
@@ -331,8 +335,37 @@ export function reduceReview(input: ReduceInput): Reduction {
   };
 }
 
+/**
+ * Apply command side effects to a cloned Ledger. Shared by reducer stage 1
+ * and the publish skip path for commands that never run a review.
+ */
+export function preprocessLedgerForCommand(
+  ledger: Ledger,
+  gate: GateDecision,
+): Ledger {
+  const next = cloneLedger(ledger);
+  const kind = gate.command?.kind;
+  if (kind === "stop") {
+    next.status = "unsubscribed";
+    return next;
+  }
+  const reset =
+    gate.resetBudget || (kind === "review" && next.status === "escalated");
+  if (reset) {
+    next.status = "active";
+    next.round = 0;
+    delete next.reason;
+  }
+  return next;
+}
+
 /** Stage 1 (Ticket 4): command preprocessing such as stop/reset. */
 export function applyCommandPreprocessing(work: ReduceWork): ReduceWork {
+  const previousRound = work.ledger.round;
+  work.ledger = preprocessLedgerForCommand(work.ledger, work.input.gate);
+  if (work.ledger.round !== previousRound) {
+    work.round = work.ledger.round + 1;
+  }
   return work;
 }
 
@@ -788,6 +821,19 @@ export function planActions(work: ReduceWork): ReduceWork {
       ],
       maxRounds: config.maxRounds,
     };
+  }
+
+  if (work.input.gate.addSubscriptionLabel) {
+    actions.push({
+      type: "add-label",
+      label: config.subscriptionLabel,
+    });
+  }
+  if (work.input.gate.removeSubscriptionLabel) {
+    actions.push({
+      type: "remove-label",
+      label: config.subscriptionLabel,
+    });
   }
 
   const stickyBody = formatStickyComment({

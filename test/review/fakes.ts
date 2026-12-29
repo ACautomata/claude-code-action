@@ -227,6 +227,55 @@ export function makeEventPayload(
   };
 }
 
+export function makeIssueCommentEvent(
+  overrides: {
+    action?: string;
+    body?: string;
+    authorLogin?: string;
+    authorType?: string;
+    issue?: Record<string, any> | null;
+    comment?: Record<string, any>;
+    number?: number;
+  } = {},
+): {
+  name: string;
+  action?: string;
+  actor: string;
+  repository: string;
+  payload: Record<string, any>;
+} {
+  const authorLogin = overrides.authorLogin ?? "alice";
+  const authorType = overrides.authorType ?? "User";
+  const number = overrides.number ?? 7;
+  const action = overrides.action ?? "created";
+  const issue =
+    overrides.issue === undefined
+      ? { number, pull_request: { url: "https://example.test/pr/7" } }
+      : overrides.issue;
+  return {
+    name: "issue_comment",
+    action,
+    actor: authorLogin,
+    repository: "owner/repo",
+    payload: {
+      action,
+      repository: {
+        name: "repo",
+        owner: { login: "owner" },
+        default_branch: "main",
+      },
+      ...(issue ? { issue } : {}),
+      comment: {
+        id: 99,
+        body: overrides.body ?? "@claude review",
+        user: { login: authorLogin, type: authorType },
+        ...overrides.comment,
+      },
+      sender: { login: authorLogin, type: authorType },
+    },
+  };
+}
+
 export interface RecordedWrite {
   method: string;
   args: any[];
@@ -239,7 +288,10 @@ export class InMemoryGitHubPort implements GitHubPort {
   labels = new Set<string>();
   writes: RecordedWrite[] = [];
   defaultBranch: string;
-  permissions = new Map<string, { permission: string; roleName?: string }>();
+  permissions = new Map<
+    string,
+    { permission: string; roleName?: string } | null
+  >();
   protectedBranches = new Set<string>();
   filesAtRef = new Map<string, string>();
   refShas = new Map<string, string>();
@@ -375,7 +427,10 @@ export class InMemoryGitHubPort implements GitHubPort {
   async getCollaboratorPermission(
     login: string,
   ): Promise<{ permission: string; roleName?: string } | null> {
-    return this.permissions.get(login) ?? { permission: "write" };
+    if (this.permissions.has(login)) {
+      return this.permissions.get(login) ?? null;
+    }
+    return { permission: "write" };
   }
 
   async isBranchProtected(branch: string): Promise<boolean> {

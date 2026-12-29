@@ -6,7 +6,7 @@ import type { Clock, GitPort, GitHubPort, StateStore } from "./ports";
 import { buildReviewPrompt } from "./prompt";
 import { buildEffectiveRules } from "./review-md";
 import { parseReviewCommand } from "./commands";
-import { decideRun } from "./skip";
+import { decideRun, detectOpenImportantStateChange, isBotActor } from "./skip";
 import { type ReviewState, statePath } from "./state";
 import type {
   DiffIndex,
@@ -642,19 +642,41 @@ export async function runPrepareReview(
   };
 
   const eventName = deps.event.name;
-  if (eventName !== "pull_request" && eventName !== "pull_request_target") {
-    if (eventName === "issue_comment") {
-      const payload = asRecord(deps.event.payload);
-      if (!asRecord(payload.issue).pull_request) {
-        return skipWithSkeleton("not-pr");
-      }
-      const command = parseReviewCommand(
-        String(asRecord(payload.comment).body ?? ""),
-        config.triggerPhrase,
-      );
-      if (!command) return skipWithSkeleton("not-command");
-      return skipWithSkeleton("unsupported-event", { command });
+  const payload = asRecord(deps.event.payload);
+  const eventAction =
+    deps.event.action ??
+    (typeof payload.action === "string" ? payload.action : undefined);
+
+  let command: ReviewCommand | null = null;
+  let issueIsPullRequest: boolean | undefined;
+  let commentAuthor: { login: string; type?: string } | null = null;
+
+  if (eventName === "issue_comment") {
+    issueIsPullRequest = Boolean(asRecord(payload.issue).pull_request);
+    if (!issueIsPullRequest) {
+      return skipWithSkeleton("not-pr");
     }
+    if (eventAction !== "created") {
+      return skipWithSkeleton("unsupported-event");
+    }
+    command = parseReviewCommand(
+      String(asRecord(payload.comment).body ?? ""),
+      config.triggerPhrase,
+    );
+    if (!command) {
+      return skipWithSkeleton("not-command");
+    }
+    const commentUser = asRecord(asRecord(payload.comment).user);
+    commentAuthor = {
+      login: String(commentUser.login ?? ""),
+      ...(typeof commentUser.type === "string"
+        ? { type: commentUser.type }
+        : {}),
+    };
+  } else if (
+    eventName !== "pull_request" &&
+    eventName !== "pull_request_target"
+  ) {
     return skipWithSkeleton("unsupported-event");
   }
 
@@ -744,10 +766,28 @@ export async function runPrepareReview(
     };
   }
 
-  // Commands are parsed in the early issue_comment branch (Ticket 4 extends it).
-  const command: ReviewCommand | null = null;
-
   const changeHash = diffs.fullDiffIndex.changeHash;
+  const hasOpenImportantStateChange = detectOpenImportantStateChange(
+    ledger,
+    threads,
+  );
+
+  let commentPermission: {
+    permission?: string;
+    roleName?: string;
+  } | null = null;
+  if (eventName === "issue_comment" && command && commentAuthor?.login) {
+    if (!isBotActor(commentAuthor.login, commentAuthor.type)) {
+      try {
+        commentPermission = await deps.github.getCollaboratorPermission(
+          commentAuthor.login,
+        );
+      } catch {
+        commentPermission = null;
+      }
+    }
+  }
+
   const gate = decideRun({
     config,
     pr,
@@ -756,9 +796,12 @@ export async function runPrepareReview(
     rulesBranch: rulesBranchResult,
     allowForkPrs: env.ALLOW_FORK_PRS === "true",
     eventName,
-    eventAction: pr.eventAction,
+    eventAction,
     command,
-    hasOpenImportantStateChange: false,
+    hasOpenImportantStateChange,
+    issueIsPullRequest,
+    commentAuthor,
+    commentPermission,
   });
 
   let prompt = "";
@@ -766,7 +809,7 @@ export async function runPrepareReview(
   let finalGate = gate;
 
   if (gate.shouldRun) {
-    const round = ledger.round + 1;
+    const round = gate.resetBudget ? 1 : ledger.round + 1;
     const incremental =
       ledger.round > 0 &&
       (gate.reason === "run-incremental" || pr.eventAction === "synchronize");
