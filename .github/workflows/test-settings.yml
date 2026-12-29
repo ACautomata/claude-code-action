@@ -4,6 +4,9 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
 
 # The Claude API is authenticated with ANTHROPIC_API_KEY against the endpoint in
 # ANTHROPIC_BASE_URL, both set in the workflow-level env below.
