@@ -272,4 +272,6 @@ export interface EscalationSummary {
   openImportant: LedgerFinding[];
   roundsTried: Array<{ round: number; outcome: string }>;
   maxRounds: number;
+  /** A→B→A oscillation findings deferred and escalated to a human. */
+  oscillations?: LedgerFinding[];
 }

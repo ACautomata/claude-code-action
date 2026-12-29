@@ -13,6 +13,7 @@ import {
   isRemovedLeftLine,
   mergeInstanceLists,
 } from "./diff";
+import { buildEscalationSummary } from "./escalation-format";
 import {
   anchorHash as hashAnchor,
   computeFingerprint,
@@ -663,12 +664,20 @@ export function finalizeRoundAndStatus(work: ReduceWork): ReduceWork {
   work.ledger.updated_at = new Date().toISOString();
 
   const openImportant = countOpenImportant(work.ledger);
-  if (openImportant > 0) {
-    work.ledger.status =
-      work.round >= config.maxRounds ? "escalated" : "active";
-    if (work.ledger.status === "escalated") {
-      work.ledger.reason = "Round cap reached with open Important findings.";
-    }
+  const oscillationDetected = work.ledger.findings.some(
+    (finding) =>
+      finding.deferred_reason === "oscillation" &&
+      finding.last_seen_round === work.round,
+  );
+  if (openImportant > 0 && work.round >= config.maxRounds) {
+    work.ledger.status = "escalated";
+    work.ledger.reason = "Round cap reached with open Important findings.";
+  } else if (oscillationDetected) {
+    work.ledger.status = "escalated";
+    work.ledger.reason =
+      "Oscillation detected (A->B->A); escalated for human review.";
+  } else if (openImportant > 0) {
+    work.ledger.status = "active";
   } else {
     work.ledger.status = "converged";
   }
@@ -811,16 +820,7 @@ export function planActions(work: ReduceWork): ReduceWork {
   const provisionalDisposition = dispositionsFor(work, "review");
   let escalation: EscalationSummary | undefined;
   if (ledger.status === "escalated") {
-    escalation = {
-      openImportant,
-      roundsTried: [
-        {
-          round: work.round,
-          outcome: `${openImportant.length} open Important`,
-        },
-      ],
-      maxRounds: config.maxRounds,
-    };
+    escalation = buildEscalationSummary(ledger, config.maxRounds);
   }
 
   if (work.input.gate.addSubscriptionLabel) {
@@ -829,7 +829,10 @@ export function planActions(work: ReduceWork): ReduceWork {
       label: config.subscriptionLabel,
     });
   }
-  if (work.input.gate.removeSubscriptionLabel) {
+  if (
+    work.input.gate.removeSubscriptionLabel ||
+    ledger.status === "escalated"
+  ) {
     actions.push({
       type: "remove-label",
       label: config.subscriptionLabel,

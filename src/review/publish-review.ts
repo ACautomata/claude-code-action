@@ -1,4 +1,12 @@
-import { findStickyComment, formatSkippedSummary } from "./formatter";
+import {
+  findStickyComment,
+  formatSkippedSummary,
+  formatStickyComment,
+} from "./formatter";
+import {
+  buildEscalationSummary,
+  formatEscalationSection,
+} from "./escalation-format";
 import {
   encodeLedgerMarker,
   emptyLedger,
@@ -14,7 +22,13 @@ import {
 } from "./reducer";
 import { parseStructuredOutput } from "./schema";
 import type { ReviewState } from "./state";
-import type { Disposition, Ledger, PlannedAction, Verdict } from "./types";
+import type {
+  Disposition,
+  Ledger,
+  LedgerFinding,
+  PlannedAction,
+  Verdict,
+} from "./types";
 import { computeDisposition } from "./verdict";
 
 export interface PublishDeps {
@@ -99,8 +113,12 @@ function skipSummary(reason: string, ledger: Ledger): string {
   return `## Claude Code Review\n\n**Verdict:** \`skipped\`\n\n${formatSkippedSummary(reason)}\n\nRound: ${ledger.round} · Open Important: ${countOpenImportant(ledger)}`;
 }
 
-function reviewSummary(disposition: Disposition, ledger: Ledger): string {
-  return [
+function reviewSummary(
+  disposition: Disposition,
+  ledger: Ledger,
+  maxRounds?: number,
+): string {
+  const lines = [
     "## Claude Code Review",
     "",
     `**Verdict:** \`${disposition.verdict}\` · **Round:** ${disposition.round}`,
@@ -109,7 +127,16 @@ function reviewSummary(disposition: Disposition, ledger: Ledger): string {
     `- Nits shown: ${disposition.nitCount}`,
     `- Suppressed: ${disposition.suppressedCount}`,
     `- Head: \`${ledger.last_reviewed_head_sha ?? "unknown"}\``,
-  ].join("\n");
+  ];
+  if (disposition.verdict === "escalated") {
+    lines.push(
+      "",
+      formatEscalationSection(
+        buildEscalationSummary(ledger, maxRounds ?? ledger.round),
+      ),
+    );
+  }
+  return lines.join("\n");
 }
 
 function describeError(error: unknown): string {
@@ -135,6 +162,185 @@ function replaceLedgerMarker(body: string, ledger: Ledger): string {
   }
   const start = last.index ?? 0;
   return `${body.slice(0, start)}${marker}${body.slice(start + last[0].length)}`;
+}
+
+type CommentRec = {
+  id: number;
+  body: string;
+  authorLogin: string;
+  authorType: string;
+};
+
+function sortOpenImportant(ledger: Ledger): LedgerFinding[] {
+  return ledger.findings
+    .filter(
+      (finding) =>
+        finding.severity === "Important" && finding.status === "open",
+    )
+    .sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        (a.line_start ?? 1) - (b.line_start ?? 1) ||
+        a.fingerprint.localeCompare(b.fingerprint),
+    );
+}
+
+function escalateLedger(ledger: Ledger): Ledger {
+  const next = JSON.parse(JSON.stringify(ledger)) as Ledger;
+  next.status = "escalated";
+  next.reason = "Round cap reached with open Important findings.";
+  return next;
+}
+
+/**
+ * Detect a concurrent review run updating the sticky ledger between prepare
+ * and publish. Round, version, last reviewed head and status are the fields a
+ * concurrent run (or command) changes.
+ */
+function ledgersDifferConcurrently(current: Ledger, expected: Ledger): boolean {
+  return (
+    current.version !== expected.version ||
+    current.round !== expected.round ||
+    current.last_reviewed_head_sha !== expected.last_reviewed_head_sha ||
+    current.status !== expected.status
+  );
+}
+
+function stickyLedgerVersion(body: string): number | null {
+  let version: number | null = null;
+  for (const match of body.matchAll(LEDGER_MARKER_RE)) {
+    if (match[0]) {
+      const versionMatch = /claude-review-ledger:v(\d+):/.exec(match[0]);
+      if (versionMatch?.[1]) version = Number(versionMatch[1]);
+    }
+  }
+  return version;
+}
+
+function stalePublishResult(
+  state: ReviewState,
+  message: string,
+): PublishResult {
+  const ledger = state.ledgerBefore;
+  const disposition = computeDisposition({
+    mode: state.config.mode,
+    round: ledger.round,
+    importantCount: countOpenImportant(ledger),
+    nitCount: 0,
+    suppressedCount: suppressedTotal(ledger),
+    status: ledger.status,
+    outcome: "skipped",
+    stale: true,
+  });
+  return resultForDisposition(ledger, disposition, message);
+}
+
+/**
+ * Read-only freshness gate applied before any GitHub write: the PR head must
+ * still match the reviewed head, and the sticky ledger must not have been
+ * changed by a concurrent run.
+ */
+async function checkFreshness(
+  deps: PublishDeps,
+  state: ReviewState,
+): Promise<
+  { ok: true; comments: CommentRec[] } | { ok: false; result: PublishResult }
+> {
+  const log = deps.log ?? (() => {});
+  const ledger = state.ledgerBefore;
+  let currentHead: string | null = null;
+  try {
+    const current = await deps.github.getPullRequest(state.pr.pullNumber);
+    currentHead = current?.headSha ?? null;
+  } catch (error) {
+    log(`Could not verify pull request head: ${describeError(error)}`);
+  }
+  if (currentHead === null) {
+    const disposition = computeDisposition({
+      mode: state.config.mode,
+      round: ledger.round,
+      importantCount: countOpenImportant(ledger),
+      nitCount: 0,
+      suppressedCount: suppressedTotal(ledger),
+      status: ledger.status,
+      outcome: "error",
+    });
+    return {
+      ok: false,
+      result: resultForDisposition(
+        ledger,
+        disposition,
+        errorSummary(
+          "Could not verify the pull request head before publishing.",
+        ),
+      ),
+    };
+  }
+  if (currentHead !== state.pr.headSha) {
+    return {
+      ok: false,
+      result: stalePublishResult(
+        state,
+        `## Claude Code Review\n\nReview expired: head moved from ${state.pr.headSha} to ${currentHead}. No comments were posted. 评审已过期。`,
+      ),
+    };
+  }
+
+  let comments: CommentRec[] = [];
+  try {
+    comments = await deps.github.listIssueComments(state.pr.pullNumber);
+  } catch (error) {
+    log(`Could not list issue comments: ${describeError(error)}`);
+    comments = [];
+  }
+  const sticky = findStickyComment(comments);
+  if (sticky) {
+    const stickyLedger = parseLedgerFromComment(sticky.body).ledger;
+    const markerVersion = stickyLedgerVersion(sticky.body);
+    if (
+      (markerVersion !== null && markerVersion !== ledger.version) ||
+      ledgersDifferConcurrently(stickyLedger, ledger)
+    ) {
+      return {
+        ok: false,
+        result: stalePublishResult(
+          state,
+          "## Claude Code Review\n\nReview expired: the sticky Review Ledger changed concurrently. No comments were posted. 评审已过期。",
+        ),
+      };
+    }
+  }
+  return { ok: true, comments };
+}
+
+function escalationStickyBody(
+  ledger: Ledger,
+  headSha: string,
+  maxRounds: number,
+): string {
+  const openImportant = sortOpenImportant(ledger);
+  return formatStickyComment({
+    ledger,
+    round: ledger.round,
+    verdict: "escalated",
+    shownImportant: openImportant.map((finding) => ({
+      file: finding.file,
+      lineStart: finding.line_start ?? 1,
+      category: finding.category,
+      summary: finding.summary ?? "",
+      ...(finding.instances !== undefined
+        ? { instances: finding.instances }
+        : {}),
+    })),
+    nits: [],
+    preExistingCount: 0,
+    suppressed: {
+      repeats: ledger.totals.suppressed_repeats,
+      outOfDelta: ledger.totals.out_of_delta_suppressed,
+    },
+    escalation: buildEscalationSummary(ledger, maxRounds),
+    headSha,
+  });
 }
 
 async function executeAction(
@@ -340,7 +546,15 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
     const pullNumber = state.pr.pullNumber;
     const label = state.config.subscriptionLabel;
     const isStop = gate.reason === "command-stop";
+    const isEscalationOnly = Boolean(gate.escalationOnly);
     let ledger = state.ledgerBefore;
+    let comments: CommentRec[] = [];
+
+    if (isStop || gate.addSubscriptionLabel || isEscalationOnly) {
+      const freshness = await checkFreshness(deps, state);
+      if (!freshness.ok) return freshness.result;
+      comments = freshness.comments;
+    }
 
     if (isStop) {
       ledger = preprocessLedgerForCommand(ledger, gate);
@@ -354,7 +568,6 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
         }
       }
       try {
-        const comments = await deps.github.listIssueComments(pullNumber);
         const sticky = findStickyComment(comments);
         if (sticky) {
           await deps.github.updateIssueComment(
@@ -364,6 +577,34 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
         }
       } catch (error) {
         const message = `Failed to update the Review Ledger after stop: ${describeError(error)}`;
+        warnings.push(message);
+        log(message);
+      }
+    } else if (isEscalationOnly) {
+      ledger = escalateLedger(ledger);
+      if (gate.removeSubscriptionLabel || state.pr.labels.includes(label)) {
+        try {
+          await deps.github.removeLabel(pullNumber, label);
+        } catch (error) {
+          const message = `Failed to remove label ${label}: ${describeError(error)}`;
+          warnings.push(message);
+          log(message);
+        }
+      }
+      try {
+        const body = escalationStickyBody(
+          ledger,
+          state.pr.headSha,
+          state.config.maxRounds,
+        );
+        const sticky = findStickyComment(comments);
+        if (sticky) {
+          await deps.github.updateIssueComment(sticky.id, body);
+        } else {
+          await deps.github.createIssueComment(pullNumber, body);
+        }
+      } catch (error) {
+        const message = `Failed to publish the escalation summary: ${describeError(error)}`;
         warnings.push(message);
         log(message);
       }
@@ -387,9 +628,19 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
       status: ledger.status,
       outcome,
     });
-    const baseSummary = isStop
-      ? `## Claude Code Review\n\n**Verdict:** \`skipped\`\n\n${formatSkippedSummary("command-stop")}\n\nRound: ${ledger.round} · Open Important: ${countOpenImportant(ledger)}`
-      : skipSummary(String(gate.reason), ledger);
+    const baseSummary = isEscalationOnly
+      ? [
+          "## Claude Code Review",
+          "",
+          `**Verdict:** \`escalated\` · **Round:** ${ledger.round}`,
+          "",
+          formatEscalationSection(
+            buildEscalationSummary(ledger, state.config.maxRounds),
+          ),
+        ].join("\n")
+      : isStop
+        ? `## Claude Code Review\n\n**Verdict:** \`skipped\`\n\n${formatSkippedSummary("command-stop")}\n\nRound: ${ledger.round} · Open Important: ${countOpenImportant(ledger)}`
+        : skipSummary(String(gate.reason), ledger);
     const summary = warnings.length
       ? [
           baseSummary,
@@ -440,89 +691,10 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
 
   const pullNumber = state.pr.pullNumber;
 
-  // Stale check before any GitHub write.
-  let currentHead: string | null = null;
-  try {
-    const current = await deps.github.getPullRequest(pullNumber);
-    currentHead = current?.headSha ?? null;
-  } catch (error) {
-    log(`Could not verify pull request head: ${describeError(error)}`);
-  }
-  if (currentHead === null) {
-    const ledger = state.ledgerBefore;
-    const disposition = computeDisposition({
-      mode,
-      round: ledger.round,
-      importantCount: countOpenImportant(ledger),
-      nitCount: 0,
-      suppressedCount: suppressedTotal(ledger),
-      status: ledger.status,
-      outcome: "error",
-    });
-    return resultForDisposition(
-      ledger,
-      disposition,
-      errorSummary("Could not verify the pull request head before publishing."),
-    );
-  }
-  if (currentHead !== state.pr.headSha) {
-    const ledger = state.ledgerBefore;
-    const disposition = computeDisposition({
-      mode,
-      round: ledger.round,
-      importantCount: countOpenImportant(ledger),
-      nitCount: 0,
-      suppressedCount: suppressedTotal(ledger),
-      status: ledger.status,
-      outcome: "skipped",
-      stale: true,
-    });
-    return resultForDisposition(
-      ledger,
-      disposition,
-      `## Claude Code Review\n\nReview expired: head moved from ${state.pr.headSha} to ${currentHead}. No comments were posted.`,
-    );
-  }
-
-  let comments: Array<{
-    id: number;
-    body: string;
-    authorLogin: string;
-    authorType: string;
-  }> = [];
-  try {
-    comments = await deps.github.listIssueComments(pullNumber);
-  } catch (error) {
-    log(`Could not list issue comments: ${describeError(error)}`);
-    comments = [];
-  }
-
-  const sticky = findStickyComment(comments);
-  if (sticky) {
-    const stickyLedger = parseLedgerFromComment(sticky.body).ledger;
-    if (
-      stickyLedger.round !== state.ledgerBefore.round ||
-      stickyLedger.last_reviewed_head_sha !==
-        state.ledgerBefore.last_reviewed_head_sha
-    ) {
-      const ledger = state.ledgerBefore;
-      const disposition = computeDisposition({
-        mode,
-        round: ledger.round,
-        importantCount: countOpenImportant(ledger),
-        nitCount: 0,
-        suppressedCount: suppressedTotal(ledger),
-        status: ledger.status,
-        outcome: "skipped",
-        stale: true,
-      });
-      return resultForDisposition(
-        ledger,
-        disposition,
-        "## Claude Code Review\n\nReview expired: the sticky Review Ledger changed concurrently. No comments were posted.",
-      );
-    }
-  }
+  // Stale head and concurrent sticky Ledger checks before any GitHub write.
+  const freshness = await checkFreshness(deps, state);
+  if (!freshness.ok) return freshness.result;
+  const comments = freshness.comments;
 
   let threads: Awaited<ReturnType<typeof deps.github.listReviewThreads>> = [];
   try {
@@ -554,7 +726,11 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
   }
 
   const summary = [
-    reviewSummary(reduction.disposition, reduction.nextLedger),
+    reviewSummary(
+      reduction.disposition,
+      reduction.nextLedger,
+      state.config.maxRounds,
+    ),
     ...(warnings.length > 0
       ? ["", "### Warnings", ...warnings.map((warning) => `- ${warning}`)]
       : []),

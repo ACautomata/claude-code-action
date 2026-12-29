@@ -1,3 +1,4 @@
+import { formatEscalationSection } from "./escalation-format";
 import {
   encodeLedgerMarker,
   MAX_LEDGER_MARKER_CHARS,
@@ -12,6 +13,8 @@ import type {
   SkipReason,
   Verdict,
 } from "./types";
+
+export { formatEscalationSection } from "./escalation-format";
 
 export const STICKY_MARKER = "<!-- claude-review-summary:v1 -->";
 
@@ -191,48 +194,6 @@ export interface FormatStickyCommentInput {
   headSha: string;
 }
 
-export function formatEscalationSection(input: {
-  openImportant: Array<{
-    file: string;
-    line_start?: number;
-    summary?: string;
-  }>;
-  roundsTried: Array<{ round: number; outcome: string }>;
-  maxRounds: number;
-}): string {
-  const lines: string[] = [];
-  lines.push("### Escalation — review round cap reached");
-  lines.push("");
-  lines.push(
-    `Automatic re-review stopped after ${input.maxRounds} round(s) with ${input.openImportant.length} open Important finding(s).`,
-  );
-  if (input.openImportant.length > 0) {
-    lines.push("");
-    lines.push("Open Important findings:");
-    for (const finding of input.openImportant) {
-      const location = `${finding.file}:${finding.line_start ?? 1}`;
-      lines.push(
-        `- \`${location}\` — ${sanitizeContent(truncateLine(finding.summary ?? "", 200))}`,
-      );
-    }
-  }
-  if (input.roundsTried.length > 0) {
-    lines.push("");
-    lines.push("Rounds tried:");
-    for (const attempt of input.roundsTried) {
-      lines.push(`- Round ${attempt.round}: ${attempt.outcome}`);
-    }
-  }
-  lines.push("");
-  lines.push(
-    "This is a signal to step back and reconsider the approach rather than keep patching individual symptoms.",
-  );
-  lines.push(
-    "请退一步重新考虑整体方案 / 转人工 review，而不是继续自动循环修复细节。",
-  );
-  return lines.join("\n");
-}
-
 export function formatSkippedSummary(reason: SkipReason | string): string {
   switch (reason) {
     case "draft":
@@ -358,6 +319,9 @@ export function formatStickyComment(input: FormatStickyCommentInput): string {
         openImportant: input.escalation.openImportant,
         roundsTried: input.escalation.roundsTried,
         maxRounds: input.escalation.maxRounds,
+        ...(input.escalation.oscillations
+          ? { oscillations: input.escalation.oscillations }
+          : {}),
       }),
     );
     lines.push("");
