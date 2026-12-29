@@ -7,6 +7,16 @@ import type {
   TriggerKind,
 } from "./types";
 
+export interface CommandActorInfo {
+  login: string;
+  type?: string;
+}
+
+export interface CommandPermissionInfo {
+  permission?: string;
+  roleName?: string;
+}
+
 export interface DecideRunInput {
   config: ReviewConfig;
   pr: PrContext;
@@ -18,6 +28,92 @@ export interface DecideRunInput {
   eventAction?: string;
   command?: ReviewCommand | null;
   hasOpenImportantStateChange?: boolean;
+  /** Whether an issue_comment event targets a pull request. */
+  issueIsPullRequest?: boolean;
+  /** Comment author from the event payload (comment.user), never the actor. */
+  commentAuthor?: CommandActorInfo | null;
+  /** Collaborator permission lookup result; null/undefined means denied. */
+  commentPermission?: CommandPermissionInfo | null;
+}
+
+export interface ThreadStateLike {
+  id: string;
+  isResolved: boolean;
+  comments: Array<unknown>;
+}
+
+export function isBotActor(
+  login: string | null | undefined,
+  type?: string | null,
+): boolean {
+  const value = (login ?? "").trim();
+  if (type === "Bot") return true;
+  return value.toLowerCase().endsWith("[bot]");
+}
+
+/**
+ * Mirrors the existing allowed_bots rules: "*" allows every bot, otherwise a
+ * comma-separated case-insensitive list where a trailing "[bot]" is optional.
+ */
+export function isAllowedBotActor(
+  actor: string,
+  allowedBots: string,
+  type?: string | null,
+): boolean {
+  const trimmed = allowedBots.trim();
+  if (!trimmed) return false;
+  if (!isBotActor(actor, type)) return false;
+  if (trimmed === "*") return true;
+  const allowed = trimmed
+    .split(",")
+    .map((bot) =>
+      bot
+        .trim()
+        .toLowerCase()
+        .replace(/\[bot\]$/, ""),
+    )
+    .filter((bot) => bot.length > 0);
+  const normalized = actor
+    .trim()
+    .toLowerCase()
+    .replace(/\[bot\]$/, "");
+  return allowed.includes(normalized);
+}
+
+export function hasReviewCommandPermission(
+  permission: CommandPermissionInfo | null | undefined,
+): boolean {
+  if (!permission) return false;
+  const level = permission.permission?.trim().toLowerCase();
+  const role = permission.roleName?.trim().toLowerCase();
+  const allowed = new Set(["admin", "maintain", "write"]);
+  return Boolean((level && allowed.has(level)) || (role && allowed.has(role)));
+}
+
+/**
+ * Whether an open Important finding's review thread changed since the last
+ * review (author resolved it or added/removed comments).
+ */
+export function detectOpenImportantStateChange(
+  ledger: Ledger,
+  threads: ThreadStateLike[],
+): boolean {
+  for (const finding of ledger.findings) {
+    if (finding.severity !== "Important" || finding.status !== "open") {
+      continue;
+    }
+    if (!finding.thread_id) continue;
+    const thread = threads.find((entry) => entry.id === finding.thread_id);
+    if (!thread) continue;
+    if (thread.isResolved) return true;
+    if (
+      finding.last_seen_thread_comment_count !== undefined &&
+      thread.comments.length !== finding.last_seen_thread_comment_count
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function triggerForAction(action: string | undefined): TriggerKind {
@@ -29,6 +125,12 @@ function triggerForAction(action: string | undefined): TriggerKind {
     return action;
   }
   return "none";
+}
+
+function triggerForCommand(kind: ReviewCommand["kind"]): TriggerKind {
+  if (kind === "always") return "command_always";
+  if (kind === "stop") return "command_stop";
+  return "command_review";
 }
 
 function gateBase(input: DecideRunInput, trigger: TriggerKind): GateDecision {
@@ -55,24 +157,85 @@ function openImportantCount(ledger: Ledger): number {
 }
 
 /**
- * Decide whether to run a review. Ticket 1 handles the pull_request
- * opened/ready_for_review/synchronize paths; Ticket 4 fills the full command,
- * permission and skip matrix behind this same pure interface.
+ * Decide whether a review should run and which side effects accompany it.
+ * Pure: all GitHub reads happen before this call.
  */
 export function decideRun(input: DecideRunInput): GateDecision {
   const { config, pr, ledger } = input;
   const action = input.eventAction ?? pr.eventAction;
-  const trigger = triggerForAction(action);
-  const gate = gateBase(input, trigger);
 
   if (input.eventName === "issue_comment") {
-    if (!input.command) {
+    const gate = gateBase(input, "none");
+    if (input.issueIsPullRequest === false) {
+      return { ...gate, reason: "not-pr" };
+    }
+    if (input.eventAction !== undefined && input.eventAction !== "created") {
+      return { ...gate, reason: "unsupported-event" };
+    }
+    const command = input.command ?? null;
+    if (!command) {
       return { ...gate, reason: "not-command" };
     }
-    // Commands are owned by Ticket 4; keep the placeholder conservative so the
-    // run step never falls through into tag mode.
-    return { ...gate, reason: "unsupported-event" };
+
+    const commandGate: GateDecision = {
+      ...gate,
+      trigger: triggerForCommand(command.kind),
+      command,
+    };
+
+    const author = input.commentAuthor ?? null;
+    const login = author?.login ?? "";
+    const authorType = author?.type;
+    if (isBotActor(login, authorType)) {
+      if (!isAllowedBotActor(login, config.allowedBots, authorType)) {
+        return { ...commandGate, reason: "bot-actor" };
+      }
+    } else if (!login || !hasReviewCommandPermission(input.commentPermission)) {
+      return { ...commandGate, reason: "permission-denied" };
+    }
+
+    if (command.kind === "stop") {
+      return {
+        ...commandGate,
+        shouldRun: false,
+        reason: "command-stop",
+        removeSubscriptionLabel: pr.labels.includes(config.subscriptionLabel),
+      };
+    }
+    if (pr.isDraft) {
+      return { ...commandGate, reason: "draft" };
+    }
+    if (pr.isFork && !input.allowForkPrs) {
+      return { ...commandGate, reason: "fork-refused" };
+    }
+    if (command.kind === "always") {
+      const sameHead =
+        ledger.round > 0 && ledger.last_reviewed_head_sha === pr.headSha;
+      if (sameHead) {
+        return {
+          ...commandGate,
+          shouldRun: false,
+          reason: "same-head",
+          addSubscriptionLabel: true,
+        };
+      }
+      return {
+        ...commandGate,
+        shouldRun: true,
+        reason: "run-full",
+        addSubscriptionLabel: true,
+      };
+    }
+    return {
+      ...commandGate,
+      shouldRun: true,
+      reason: "run-full",
+      resetBudget: ledger.status === "escalated",
+    };
   }
+
+  const trigger = triggerForAction(action);
+  const gate = gateBase(input, trigger);
 
   if (
     input.eventName !== "pull_request" &&

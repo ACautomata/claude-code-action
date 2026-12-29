@@ -1,7 +1,17 @@
 import { findStickyComment, formatSkippedSummary } from "./formatter";
-import { emptyLedger, parseLedgerFromComment } from "./ledger";
+import {
+  encodeLedgerMarker,
+  emptyLedger,
+  MAX_LEDGER_MARKER_CHARS,
+  parseLedgerFromComment,
+  trimLedgerForStorage,
+} from "./ledger";
 import type { GitHubPort, StateStore } from "./ports";
-import { reduceReview, toReviewOutcome } from "./reducer";
+import {
+  preprocessLedgerForCommand,
+  reduceReview,
+  toReviewOutcome,
+} from "./reducer";
 import { parseStructuredOutput } from "./schema";
 import type { ReviewState } from "./state";
 import type { Disposition, Ledger, PlannedAction, Verdict } from "./types";
@@ -109,6 +119,22 @@ function describeError(error: unknown): string {
   }
   const message = error instanceof Error ? error.message : String(error);
   return message.slice(0, 200);
+}
+
+const LEDGER_MARKER_RE =
+  /<!--\s*claude-review-ledger:v\d+:[A-Za-z0-9_-]+\s*-->/g;
+
+function replaceLedgerMarker(body: string, ledger: Ledger): string {
+  const storage = trimLedgerForStorage(ledger);
+  const marker = encodeLedgerMarker(storage.ledger);
+  if (marker.length > MAX_LEDGER_MARKER_CHARS) return body;
+  const matches = [...body.matchAll(LEDGER_MARKER_RE)];
+  const last = matches.at(-1);
+  if (!last) {
+    return `${body.trimEnd()}\n\n${marker}`;
+  }
+  const start = last.index ?? 0;
+  return `${body.slice(0, start)}${marker}${body.slice(start + last[0].length)}`;
 }
 
 async function executeAction(
@@ -309,8 +335,49 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
   }
 
   if (!state.gate.shouldRun) {
-    const ledger = state.ledgerBefore;
-    const outcome = state.gate.escalationOnly ? "escalated" : "skipped";
+    const gate = state.gate;
+    const warnings: string[] = [];
+    const pullNumber = state.pr.pullNumber;
+    const label = state.config.subscriptionLabel;
+    const isStop = gate.reason === "command-stop";
+    let ledger = state.ledgerBefore;
+
+    if (isStop) {
+      ledger = preprocessLedgerForCommand(ledger, gate);
+      if (gate.removeSubscriptionLabel) {
+        try {
+          await deps.github.removeLabel(pullNumber, label);
+        } catch (error) {
+          const message = `Failed to remove label ${label}: ${describeError(error)}`;
+          warnings.push(message);
+          log(message);
+        }
+      }
+      try {
+        const comments = await deps.github.listIssueComments(pullNumber);
+        const sticky = findStickyComment(comments);
+        if (sticky) {
+          await deps.github.updateIssueComment(
+            sticky.id,
+            replaceLedgerMarker(sticky.body, ledger),
+          );
+        }
+      } catch (error) {
+        const message = `Failed to update the Review Ledger after stop: ${describeError(error)}`;
+        warnings.push(message);
+        log(message);
+      }
+    } else if (gate.addSubscriptionLabel) {
+      try {
+        await deps.github.addLabel(pullNumber, label);
+      } catch (error) {
+        const message = `Failed to add label ${label}: ${describeError(error)}`;
+        warnings.push(message);
+        log(message);
+      }
+    }
+
+    const outcome = gate.escalationOnly ? "escalated" : "skipped";
     const disposition = computeDisposition({
       mode,
       round: ledger.round,
@@ -320,11 +387,18 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
       status: ledger.status,
       outcome,
     });
-    return resultForDisposition(
-      ledger,
-      disposition,
-      skipSummary(String(state.gate.reason), ledger),
-    );
+    const baseSummary = isStop
+      ? `## Claude Code Review\n\n**Verdict:** \`skipped\`\n\n${formatSkippedSummary("command-stop")}\n\nRound: ${ledger.round} · Open Important: ${countOpenImportant(ledger)}`
+      : skipSummary(String(gate.reason), ledger);
+    const summary = warnings.length
+      ? [
+          baseSummary,
+          "",
+          "### Warnings",
+          ...warnings.map((warning) => `- ${warning}`),
+        ].join("\n")
+      : baseSummary;
+    return resultForDisposition(ledger, disposition, summary);
   }
 
   if (env.REVIEW_RUN_CONCLUSION === "failure") {

@@ -5,8 +5,9 @@ function escapeRegExp(value: string): string {
 }
 
 /**
- * Parse a review command from the first line of a comment body.
- * Ticket 4 extends permission and trigger handling; the grammar lives here.
+ * Parse a review command from the first line of a top-level PR comment body.
+ * Leading/trailing whitespace is ignored, the match must cover the whole first
+ * line (case-insensitive), and any following lines are ignored.
  */
 export function parseReviewCommand(
   body: string | undefined | null,
@@ -14,7 +15,9 @@ export function parseReviewCommand(
 ): ReviewCommand | null {
   if (!body) return null;
   const phrase = triggerPhrase.trim() || "@claude";
-  const firstLine = body.split(/\r?\n/)[0]?.trim() ?? "";
+  const trimmed = body.trim();
+  if (!trimmed) return null;
+  const firstLine = trimmed.split(/\r?\n/)[0]?.trim() ?? "";
   const regex = new RegExp(
     `^${escapeRegExp(phrase)}\\s+review(?:\\s+(always|stop))?\\s*$`,
     "i",
