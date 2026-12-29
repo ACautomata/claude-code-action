@@ -321,8 +321,15 @@ async function loadPrContext(
   }
 
   const isFork = snapshot.headRepoIsFork;
+  const configuredBase = deps.env.BASE_BRANCH?.trim();
+  const trustedBaseCandidate =
+    configuredBase && isSafeBranchName(configuredBase)
+      ? configuredBase
+      : isSafeBranchName(snapshot.baseRef)
+        ? snapshot.baseRef
+        : defaultBranch;
   const candidateRulesBranch =
-    authorHasWrite && !isFork ? snapshot.baseRef : defaultBranch;
+    authorHasWrite && !isFork ? trustedBaseCandidate : defaultBranch;
   const rulesBranch = isSafeBranchName(candidateRulesBranch)
     ? candidateRulesBranch
     : defaultBranch;
@@ -509,11 +516,15 @@ async function loadRules(
   };
 
   let branch = rulesBranch;
+  let source: EffectiveRules["source"] =
+    pr.authorHasWrite && !pr.isFork ? "base" : "default";
   let text = await fetchText(branch);
   if (text === null && branch !== defaultBranch && defaultBranch) {
     branch = defaultBranch;
+    source = "default";
     text = await fetchText(branch);
   }
+  if (text === null) source = "none";
 
   let rulesSha: string | null = null;
   if (text !== null) {
@@ -543,9 +554,6 @@ async function loadRules(
       }
     }
   }
-
-  const source: EffectiveRules["source"] =
-    text === null ? "none" : branch === pr.baseRef ? "base" : "default";
 
   const rules = buildEffectiveRules({
     markdown: text,

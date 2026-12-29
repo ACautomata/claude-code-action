@@ -1,4 +1,4 @@
-import { createOctokit } from "../../github/api/client";
+import { createOctokit, type Octokits } from "../../github/api/client";
 import { retryWithBackoff } from "../../utils/retry";
 import type {
   GitHubPort,
@@ -95,16 +95,18 @@ export interface OctokitGitHubAdapterOptions {
   owner: string;
   repo: string;
   pullNumber: number;
+  /** Optional injected client for tests; production builds one from the token. */
+  octokit?: Octokits;
 }
 
 export class OctokitGitHubAdapter implements GitHubPort {
-  private readonly octokit: ReturnType<typeof createOctokit>;
+  private readonly octokit: Octokits;
   private readonly owner: string;
   private readonly repo: string;
   private readonly pullNumber: number;
 
   constructor(options: OctokitGitHubAdapterOptions) {
-    this.octokit = createOctokit(options.token);
+    this.octokit = options.octokit ?? createOctokit(options.token);
     this.owner = options.owner;
     this.repo = options.repo;
     this.pullNumber = options.pullNumber;

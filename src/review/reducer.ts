@@ -22,6 +22,7 @@ import {
   STICKY_MARKER,
 } from "./formatter";
 import { trimLedgerForStorage } from "./ledger";
+import { matchesExcludedGlob } from "./review-md";
 import type { StructuredOutput } from "./schema";
 import type { ReviewThreadSnapshot } from "./ports";
 import type {
@@ -464,8 +465,58 @@ export function aggregateSameClassInstances(work: ReduceWork): ReduceWork {
   return work;
 }
 
-/** Stage 7 (Ticket 6): excluded globs, effective nit cap, severity relaxations. */
+/**
+ * Stage 7 (Ticket 6): deterministic REVIEW.md filters. Excluded path globs drop
+ * findings introduced this round, and the effective Nit cap bounds how many
+ * Nits are shown. Severity relaxations are already encoded in the effective
+ * rules (and are prompt-only when they cannot be applied mechanically).
+ */
 export function applyReviewRulesFilters(work: ReduceWork): ReduceWork {
+  const rules = work.input.rules;
+  if (!rules) return work;
+
+  if (rules.excludedGlobs.length > 0) {
+    const removedFingerprints = new Set<string>();
+    let removedPreExisting = 0;
+    work.ledger.findings = work.ledger.findings.filter((entry) => {
+      if (
+        entry.first_seen_round === work.round &&
+        matchesExcludedGlob(entry.file, rules.excludedGlobs)
+      ) {
+        removedFingerprints.add(entry.fingerprint);
+        if (entry.severity === "Pre-existing") removedPreExisting++;
+        return false;
+      }
+      return true;
+    });
+    if (removedFingerprints.size > 0) {
+      work.newFindings = work.newFindings.filter(
+        (finding) => !removedFingerprints.has(finding.fingerprint),
+      );
+      work.preExistingCount = Math.max(
+        0,
+        work.preExistingCount - removedPreExisting,
+      );
+    }
+  }
+
+  const nitCap = Math.max(0, rules.nitCap);
+  const nits = work.newFindings
+    .filter((finding) => finding.severity === "Nit")
+    .sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        a.lineStart - b.lineStart ||
+        a.fingerprint.localeCompare(b.fingerprint),
+    );
+  if (nits.length > nitCap) {
+    const kept = new Set(
+      nits.slice(0, nitCap).map((finding) => finding.fingerprint),
+    );
+    work.newFindings = work.newFindings.filter(
+      (finding) => finding.severity !== "Nit" || kept.has(finding.fingerprint),
+    );
+  }
   return work;
 }
 

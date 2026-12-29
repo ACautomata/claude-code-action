@@ -421,6 +421,8 @@ export class InMemoryGitPort implements GitPort {
   diffByRange = new Map<string, string>();
   diffError: Error | null = null;
   fetchCalls: Array<{ refspec: string; depth?: number }> = [];
+  showFileCalls: Array<{ ref: string; path: string }> = [];
+  revParseCalls: string[] = [];
 
   constructor(
     options: {
@@ -442,6 +444,7 @@ export class InMemoryGitPort implements GitPort {
   }
 
   async revParse(ref: string): Promise<string | null> {
+    this.revParseCalls.push(ref);
     return this.refShas.get(ref) ?? null;
   }
 
@@ -450,6 +453,7 @@ export class InMemoryGitPort implements GitPort {
   }
 
   async showFile(ref: string, path: string): Promise<string | null> {
+    this.showFileCalls.push({ ref, path });
     return this.showFiles.get(`${ref}:${path}`) ?? null;
   }
 
