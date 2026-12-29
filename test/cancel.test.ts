@@ -54,7 +54,7 @@ while :; do sleep 1; done
 const stepScript = (metadata: string) =>
   metadata
     .split(/^    - name: /m)
-    .find((step) => step.includes("${GITHUB_ACTION_PATH}/src/"))!
+    .find((step) => step.startsWith("Run Claude Code Action"))!
     .match(/^      run: \|\n((?: {8}.*\n|\n)+)/m)![1]!
     .replace(/^ {8}/gm, "");
 
