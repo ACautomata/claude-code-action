@@ -22,6 +22,13 @@ env:
   # Anthropic-compatible endpoint (Zhipu GLM maps claude-* model names server-side)
   ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
   ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
+  # Route opus/fable to GLM-5.4 and the rest (sonnet/haiku/auto-mode classifier) to GLM-5.3-Flash
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4[1m]"
+  ANTHROPIC_DEFAULT_FABLE_MODEL: "glm-5.4[1m]"
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
+  ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
+  CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
   API_TIMEOUT_MS: "3000000"
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 
