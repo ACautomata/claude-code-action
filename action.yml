@@ -333,6 +333,26 @@ runs:
         echo "/usr/bin" >> "$GITHUB_PATH"
         echo "/bin" >> "$GITHUB_PATH"
 
+    - name: Resolve review mode
+      id: review-mode
+      if: inputs.review == 'true'
+      shell: bash
+      env:
+        REVIEW_MODE_INPUT: ${{ inputs.review_mode }}
+      run: |
+        # Keep enforce even if prepare fails before writing its outputs; a
+        # missing output must not downgrade enforcement to observe.
+        mode=observe
+        normalized="$(printf '%s' "${REVIEW_MODE_INPUT:-}" \
+          | tr '[:upper:]' '[:lower:]' \
+          | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ "$normalized" = "enforce" ]; then
+          mode=enforce
+        fi
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Prepare Claude review
       id: review-prepare
       if: inputs.review == 'true'
@@ -542,7 +562,7 @@ runs:
         GITHUB_TOKEN: ${{ steps.run.outputs.github_token || github.token }}
         STRUCTURED_OUTPUT: ${{ steps.run.outputs.structured_output }}
         REVIEW_RUN_CONCLUSION: ${{ steps.run.outputs.conclusion }}
-        REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || 'observe' }}
+        REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}
         REVIEW_STATE_DIR: ${{ runner.temp }}/claude-review
         BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
       run: |

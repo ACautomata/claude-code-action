@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { YAML } from "bun";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "../..");
@@ -57,6 +59,50 @@ function evalTernary(
   return evalOperand(b);
 }
 
+/** Evaluate `${{ a || b }}` step-output fallbacks used by action.yml. */
+function evalFallback(expr: string, values: Record<string, string>): string {
+  const match = expr.match(/^\$\{\{\s*(.+?)\s*\|\|\s*(.+?)\s*\}\}$/);
+  if (!match) throw new Error(`unexpected expression: ${expr}`);
+  for (const operand of [match[1]!, match[2]!]) {
+    const stepOutput = operand.match(/^steps\.(.+)\.outputs\.(.+)$/);
+    if (!stepOutput) throw new Error(`unexpected operand ${operand}`);
+    const value = values[`${stepOutput[1]}.${stepOutput[2]}`];
+    if (value) return value;
+  }
+  return "";
+}
+
+function runResolveReviewMode(input: string | undefined): {
+  outputs: Record<string, string>;
+  status: number | null;
+} {
+  const step = stepByName("Resolve review mode");
+  const dir = mkdtempSync(join(tmpdir(), "resolve-review-mode-"));
+  try {
+    const outputFile = join(dir, "github-output");
+    writeFileSync(outputFile, "");
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "",
+      GITHUB_OUTPUT: outputFile,
+    };
+    if (input !== undefined) env.REVIEW_MODE_INPUT = input;
+    const result = spawnSync(
+      "bash",
+      ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", String(step.run)],
+      { env, encoding: "utf8" },
+    );
+    const outputs: Record<string, string> = {};
+    for (const line of readFileSync(outputFile, "utf8").split("\n")) {
+      if (!line) continue;
+      const separator = line.indexOf("=");
+      outputs[line.slice(0, separator)] = line.slice(separator + 1);
+    }
+    return { outputs, status: result.status };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 describe("review action wiring", () => {
   test("declares all eight review inputs with defaults and no collisions", () => {
     const expected: Record<string, string> = {
@@ -97,6 +143,10 @@ describe("review action wiring", () => {
   });
 
   test("orders prepare before run and publish before cleanup and token revocation", () => {
+    expect(indexOfStep("Resolve review mode")).toBeGreaterThan(-1);
+    expect(indexOfStep("Resolve review mode")).toBeLessThan(
+      indexOfStep("Prepare Claude review"),
+    );
     expect(indexOfStep("Prepare Claude review")).toBeGreaterThan(-1);
     expect(indexOfStep("Prepare Claude review")).toBeLessThan(
       indexOfStep("Run Claude Code Action"),
@@ -232,8 +282,8 @@ describe("review action wiring", () => {
     expect(String(publish.env.REVIEW_RUN_CONCLUSION)).toBe(
       "${{ steps.run.outputs.conclusion }}",
     );
-    expect(String(publish.env.REVIEW_MODE)).toContain(
-      "steps.review-prepare.outputs.review_mode || 'observe'",
+    expect(String(publish.env.REVIEW_MODE)).toBe(
+      "${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}",
     );
     expect(publish.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe("0");
     expect(String(publish.run)).toContain("src/entrypoints/review-publish.ts");
@@ -245,6 +295,60 @@ describe("review action wiring", () => {
     expect(body).not.toContain("DELETE");
     expect(JSON.stringify(publish.env)).not.toMatch(/inputs\./);
     expect(JSON.stringify(publish.env)).not.toMatch(/env\./);
+  });
+
+  test("resolve review mode step normalizes the input before prepare runs", () => {
+    const resolve = stepByName("Resolve review mode");
+    expect(resolve.id).toBe("review-mode");
+    expect(String(resolve.if)).toBe("inputs.review == 'true'");
+    expect(String(resolve.env.REVIEW_MODE_INPUT)).toBe(
+      "${{ inputs.review_mode }}",
+    );
+    expect(String(resolve.run)).not.toContain("${{");
+
+    expect(runResolveReviewMode("enforce")).toEqual({
+      outputs: { mode: "enforce" },
+      status: 0,
+    });
+    expect(runResolveReviewMode(" ENFORCE ")).toEqual({
+      outputs: { mode: "enforce" },
+      status: 0,
+    });
+    for (const value of ["observe", "", "bogus", undefined]) {
+      expect(runResolveReviewMode(value)).toEqual({
+        outputs: { mode: "observe" },
+        status: 0,
+      });
+    }
+  });
+
+  test("publish falls back to the resolved mode when prepare writes no output", () => {
+    const publish = stepByName("Publish Claude review");
+    const expr = String(publish.env.REVIEW_MODE);
+
+    // Prepare crashed before writing review_mode: keep the resolved enforce.
+    const resolvedEnforce = runResolveReviewMode("enforce").outputs;
+    expect(
+      evalFallback(expr, {
+        "review-mode.mode": resolvedEnforce.mode ?? "",
+      }),
+    ).toBe("enforce");
+
+    const resolvedObserve = runResolveReviewMode("observe").outputs;
+    expect(
+      evalFallback(expr, {
+        "review-mode.mode": resolvedObserve.mode ?? "",
+      }),
+    ).toBe("observe");
+
+    // Prepare output wins when it exists, and missing both is empty (observe).
+    expect(
+      evalFallback(expr, {
+        "review-prepare.review_mode": "enforce",
+        "review-mode.mode": "observe",
+      }),
+    ).toBe("enforce");
+    expect(evalFallback(expr, {})).toBe("");
   });
 
   test("no step puts GitHub expressions inside a run script", () => {

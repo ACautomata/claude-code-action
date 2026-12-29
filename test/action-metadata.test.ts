@@ -269,7 +269,7 @@ describe("action metadata", () => {
       "STRUCTURED_OUTPUT: ${{ steps.run.outputs.structured_output }}",
     );
     expect(publishStep).toContain(
-      "REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || 'observe' }}",
+      "REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}",
     );
   });
 });
