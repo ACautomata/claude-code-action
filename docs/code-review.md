@@ -118,6 +118,13 @@ Review mode reuses the existing authentication and context inputs:
   `issues: write`, plus read access to branch protection/rules if you want
   protected-branch rules to apply. The workflow's own `github.token` is also
   used by the prepare step and by publish when the Claude run was skipped.
+  The action identifies its own sticky summary comment and review threads by
+  the authenticated token's login (`GET /user`), so a user PAT works as well as
+  the default App bot identity. When the viewer login cannot be determined
+  (for example an App installation token without `/user` access), it falls
+  back to the historical bot heuristic (`bot_name` or an author that is a Bot
+  or ends in `[bot]`). A marker pasted by another user is never treated as the
+  action's own sticky comment or thread.
 - `base_branch`: for a trusted PR author (write or admin permission, not a
   fork), prefer this branch for reading `REVIEW.md` if it is a safe branch
   name; otherwise the PR base branch, falling back to the default branch. Do
@@ -202,14 +209,19 @@ empty strings. The existing outputs (`conclusion`, `execution_file`,
 normal behavior; in review mode `structured_output` contains the review's raw
 structured output JSON when the Claude run executed.
 
-| Output                    | Description                                                                                                                                                |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `review_verdict`          | One of `pass`, `fail`, `skipped`, `escalated`, or `error` (see [Verdicts and exit codes](#verdicts-and-exit-codes)).                                       |
-| `review_round`            | Review round number represented by the latest Review Ledger after this run (`0` when no ledger exists yet).                                                |
-| `review_important_count`  | Number of `Important` findings still open after this run (from the ledger on skips and errors).                                                            |
-| `review_nit_count`        | Number of Nits shown in the summary for this review (`0` on skips and errors).                                                                             |
-| `review_suppressed_count` | Cumulative suppressed findings in the ledger: `suppressed_repeats + out_of_delta_suppressed`.                                                              |
-| `review_ledger`           | Compact JSON of the Review Ledger after this run. Preserved on skips and runtime errors; an empty ledger for a missing state or fatal configuration error. |
+| Output                    | Description                                                                                                                                                                                                                                                                                        |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `review_verdict`          | One of `pass`, `fail`, `skipped`, `escalated`, or `error` (see [Verdicts and exit codes](#verdicts-and-exit-codes)).                                                                                                                                                                               |
+| `review_round`            | Review round number represented by the latest Review Ledger after this run (`0` when no ledger exists yet).                                                                                                                                                                                        |
+| `review_important_count`  | Number of `Important` findings still open after this run (from the ledger on skips and errors).                                                                                                                                                                                                    |
+| `review_nit_count`        | Number of Nits shown in the summary for this review (`0` on skips and errors).                                                                                                                                                                                                                     |
+| `review_suppressed_count` | Cumulative suppressed findings in the ledger: `suppressed_repeats + out_of_delta_suppressed`.                                                                                                                                                                                                      |
+| `review_ledger`           | Compact JSON of the Review Ledger after this run, including the metrics fields. An empty ledger when no ledger was loaded (first review or a skip before loading); a loaded ledger is preserved on skips and runtime errors; a missing state or fatal configuration error reports an empty ledger. |
+
+The ledger JSON always includes the metrics fields described under
+[Review Ledger and sticky summary](#review-ledger-and-sticky-summary):
+`fixed_total`, `dismissed_total`, `first_round_completed`,
+`first_round_passed`, and `first_round_open_important`.
 
 Behavior on skip and error:
 
@@ -326,7 +338,10 @@ non-command comment skips as `not-command` instead of running the normal
 
 | Situation                                                                                                                                   | Behavior                                                                                                                                                                                                                                                 |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `opened` or `ready_for_review`, non-draft, fork allowed                                                                                     | Round 1 full PR review. Does not add or remove the subscription label. Subsequent pushes are not reviewed automatically until subscribed.                                                                                                                |
+| `opened` or `ready_for_review`, non-draft, fork allowed, no prior review state                                                              | Round 1 full PR review. Does not add or remove the subscription label. Subsequent pushes are not reviewed automatically until subscribed.                                                                                                                |
+| `opened` or `ready_for_review` when the ledger already reviewed the same head                                                               | Skipped as `same-head`, zero writes, existing ledger preserved. A `ready_for_review` → draft → `ready_for_review` cycle on the same head does not review twice or increment the round.                                                                   |
+| `opened` or `ready_for_review` when the diff change hash equals the last reviewed hash                                                      | Skipped as `no-change`, zero writes, existing ledger preserved (unless an open `Important` thread changed state, which runs the review).                                                                                                                 |
+| `opened`, `ready_for_review`, or `synchronize` when ledger status is `unsubscribed`, `converged`, or `escalated`                            | Skipped with that status reason, zero writes (draft and fork refusals are checked first).                                                                                                                                                                |
 | Draft PR (`opened`, `ready_for_review`, or `synchronize`)                                                                                   | Skipped as `draft`, zero writes, existing ledger preserved. `@claude review stop` still works on drafts.                                                                                                                                                 |
 | Fork PR with `allow_fork_prs` not `"true"`                                                                                                  | Skipped as `fork-refused`, zero writes. The existing run step also refuses fork PRs by default.                                                                                                                                                          |
 | `synchronize` with no subscription label (or ledger status `unsubscribed`)                                                                  | Skipped as `unsubscribed`, zero writes.                                                                                                                                                                                                                  |
@@ -363,11 +378,11 @@ Command parsing:
   mentions later in the comment, or a command on a later line do not match.
 - The trigger phrase is matched literally (regex metacharacters are escaped).
 
-| Command                 | Behavior                                                                                                                                                                                                                                                                                                      | Label effect                                   | Verdict / side effects                                                                                                |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `@claude review`        | Runs one full review (round 1 of a new budget if the ledger was `escalated`; otherwise the next round in the current budget). Runs even when the head was already reviewed. Does not change the subscription label.                                                                                           | None                                           | Review verdict (`pass`/`fail`/`escalated`). On draft: skipped as `draft`. On refused fork: skipped as `fork-refused`. |
-| `@claude review always` | Adds the subscription label and runs one full review unless the latest head was already reviewed; if the head was already reviewed, only adds the label and skips. Does **not** reset an `escalated` budget.                                                                                                  | Adds `review_subscription_label`               | Review verdict, or `skipped` when only the label is added.                                                            |
-| `@claude review stop`   | Does not run Claude. Removes the subscription label if the PR has it, marks the ledger status `unsubscribed`, and skips. Works on draft and fork PRs for an authorized commenter (write, maintain, or admin). Does not create a sticky comment if none exists; if one exists, updates its ledger marker only. | Removes `review_subscription_label` if present | `skipped` (exit `0`).                                                                                                 |
+| Command                 | Behavior                                                                                                                                                                                                                                                                                                                                                                                                        | Label effect                                   | Verdict / side effects                                                                                                |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `@claude review`        | Runs one full review (round 1 of a new budget if the ledger was `escalated`; otherwise the next round in the current budget). Runs even when the head was already reviewed. When the ledger still has open `Important` findings, the full review also verifies each one (`FIXED` / `NOT_FIXED` / `DISMISSED_BY_REPLY`) in `verifications` just like a closed-set round. Does not change the subscription label. | None                                           | Review verdict (`pass`/`fail`/`escalated`). On draft: skipped as `draft`. On refused fork: skipped as `fork-refused`. |
+| `@claude review always` | Adds the subscription label and runs one full review unless the latest head was already reviewed; if the head was already reviewed, only adds the label and skips. Does **not** reset an `escalated` budget.                                                                                                                                                                                                    | Adds `review_subscription_label`               | Review verdict, or `skipped` when only the label is added.                                                            |
+| `@claude review stop`   | Does not run Claude. Removes the subscription label if the PR has it, marks the ledger status `unsubscribed`, and skips. Works on draft and fork PRs for an authorized commenter (write, maintain, or admin). Does not create a sticky comment if none exists; if one exists, updates its ledger marker only.                                                                                                   | Removes `review_subscription_label` if present | `skipped` (exit `0`).                                                                                                 |
 
 Who may issue a command:
 
@@ -386,7 +401,10 @@ Who may issue a command:
 
 After `@claude review` resets an `escalated` ledger, status returns to `active`
 and round to `1`, giving a fresh budget of up to `review_max_rounds` automatic
-rounds. `@claude review always` does not reset the budget, and a manual
+rounds. If the reset run verifies the previously open `Important` findings as
+`FIXED` (or `DISMISSED_BY_REPLY`), they close, their threads are resolved, and
+the ledger converges to `pass`; `NOT_FIXED` keeps them open and counts against
+the new budget. `@claude review always` does not reset the budget, and a manual
 `@claude review` on an `active`, `converged`, or `unsubscribed` ledger does not
 reset it either; the round continues from the existing count.
 
@@ -398,7 +416,12 @@ verification, then returns structured `Important`, `Nit`, and `Pre-existing`
 findings. Only findings with confidence at least `0.8` survive, and only
 `Important` findings are candidates for inline comments. `Nit` findings are
 shown only in the summary (at most the effective Nit cap), and `Pre-existing`
-findings are counted only and never posted inline.
+findings are counted only and never posted inline. A full review with an empty
+ledger returns `verifications: []`; a later full review (manual `@claude
+review`, an `escalated` budget reset, or `opened`/`ready_for_review` with an
+existing ledger) still performs full discovery **and** verifies every open
+`Important` finding with the same closed-set rules below. A missing
+verification is treated conservatively as `NOT_FIXED`.
 
 **Rounds 2+ (incremental re-review)** run only for a subscribed `synchronize`
 with real changes and an active ledger. They have two stages:
@@ -450,7 +473,12 @@ Deterministic publishing rules:
   follow-up reply is posted at most once per finding (`followup_replies` is
   capped at 1) and only when the PR author has replied in this action's own
   thread. Replies and resolves also apply when `review_post_inline: false` for
-  existing threads.
+  existing threads. When the author manually resolves this action's own
+  thread, the next round marks the matching open `Important` finding
+  `dismissed` (keeping its thread id and summary), does not resolve it again,
+  and it no longer blocks (`enforce` passes). Only a later regression that
+  changes the finding's anchor inside the fix diff reopens it; a verified
+  `FIXED` result is recorded as `fixed` instead of `dismissed`.
 - **Nit cap**: the effective cap is the `REVIEW.md` cap when allowed, otherwise
   `review_max_nits`; `review_max_nits: "0"` hides Nits. Shown Nits are sorted
   deterministically by file, line, and fingerprint and appear only in the
@@ -492,9 +520,11 @@ after rethinking the approach.
 
 If the reviewer marks a new finding with `oscillation_of` pointing at a
 finding that was fixed in an earlier round, the finding is deferred with
-reason `oscillation` instead of reopening a back-and-forth loop. The round
-escalates immediately for human review even when no `Important` findings are
-open:
+reason `oscillation` instead of reopening a back-and-forth loop. This also
+covers an exact A→B→A revert that produces the same fingerprint and anchor as
+the earlier fixed finding: it is deferred as `oscillation` rather than being
+suppressed as a repeat. The round escalates immediately for human review even
+when no `Important` findings are open:
 
 - Ledger status becomes `escalated` with an oscillation reason.
 - The subscription label is removed.
@@ -513,11 +543,13 @@ open:
 The action keeps state in a single sticky issue comment on the pull request.
 
 - **Sticky summary marker**: the comment body starts with
-  `<!-- claude-review-summary:v1 -->` and must be authored by a bot account
-  (bot type or a login ending in `[bot]`). The action updates the existing
-  sticky comment in place; if none exists, it creates one (except
-  `@claude review stop`, which updates an existing comment and never creates
-  one).
+  `<!-- claude-review-summary:v1 -->` and must be authored by the action's own
+  identity: the authenticated viewer login from `GET /user` when available
+  (including a user PAT passed as `github_token`), otherwise the bot heuristic
+  (bot type or a login ending in `[bot]`, or the configured `bot_name`). The
+  action updates the existing sticky comment in place; if none exists, it
+  creates one (except `@claude review stop`, which updates an existing comment
+  and never creates one).
 - **Review Ledger marker**: the visible summary ends with a hidden HTML comment
   `<!-- claude-review-ledger:v1:<base64url JSON> -->` containing the Review
   Ledger, version 1. The ledger records `version`, `round`,
@@ -525,8 +557,19 @@ The action keeps state in a single sticky issue comment on the pull request.
   `converged`, `escalated`, `unsubscribed`), `findings` (fingerprint, file,
   category, severity, status, first/last seen round, fix attempts, thread id
   and comment id, follow-up count, anchor information, summary, instances,
-  deferred reason), `review_rules_sha`, and `totals`
-  (`posted_important`, `suppressed_repeats`, `out_of_delta_suppressed`).
+  deferred reason), `review_rules_sha`, `totals` (`posted_important`,
+  `suppressed_repeats`, `out_of_delta_suppressed`), and the optional metrics
+  fields `fixed_total`, `dismissed_total`, `first_round_completed`,
+  `first_round_passed`, and `first_round_open_important`. The metrics fields
+  are backward compatible: an older v1 ledger without them parses with `0` /
+  `false` / `null` defaults. `fixed_total` accumulates each finding that
+  transitions to `fixed` (a discovered fix is counted again if a closed
+  finding reopens and is later fixed); `dismissed_total` similarly counts
+  transitions to `dismissed`. `first_round_completed` /
+  `first_round_passed` / `first_round_open_important` record the outcome of the
+  initial round 1 (whether zero `Important` findings were open when it
+  finished). Later rounds and manual budget resets never overwrite that
+  first-round result.
 - **Storage limits and recovery**: the marker is trimmed to fit GitHub's
   comment size limit (32 KB for the marker), keeping open findings and the most
   recent closed findings first, then shortening text fields, then dropping
@@ -544,12 +587,15 @@ The action keeps state in a single sticky issue comment on the pull request.
   thread ours.
 - **Summary content**: the sticky comment shows the verdict, round, head SHA,
   a metrics table (open `Important`, Nits shown, Pre-existing count, suppressed
-  repeats and out-of-delta counts), the open `Important` list with locations and
+  repeats and out-of-delta counts), a **Metrics** line (current round,
+  cumulative `fixed_total`, `suppressed_repeats`, and the first-round result
+  with its open `Important` count), the open `Important` list with locations and
   any still-present instances, the Nits list, Pre-existing count, folded
   suppressed/out-of-delta findings, rejected `REVIEW.md` relaxation notes when
   the rules branch is unprotected, and the escalation section when applicable.
-  Model-provided text is HTML-escaped so finding text cannot forge or break
-  the ledger marker or any other HTML comment.
+  The publish step summary shows the same **Metrics** line. Model-provided text
+  is HTML-escaped so finding text cannot forge or break the ledger marker or
+  any other HTML comment.
 - **Freshness checks**: before any review publish write, publish re-reads the
   PR head and the sticky ledger. If the head moved since prepare, or the sticky
   ledger changed concurrently (version/round/last head/status differ from the

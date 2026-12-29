@@ -241,7 +241,7 @@ outputs:
     description: "Cumulative suppressed findings (repeats + out-of-delta)"
     value: ${{ steps.review-publish.outputs.review_suppressed_count }}
   review_ledger:
-    description: "Compact JSON of the Review Ledger after this run (unchanged on skip/error)"
+    description: "Compact JSON of the Review Ledger after this run: an empty ledger when no ledger was loaded (first review or a skip before loading), otherwise the loaded or updated ledger preserved on skips and runtime errors"
     value: ${{ steps.review-publish.outputs.review_ledger }}
 
 runs:
@@ -352,6 +352,7 @@ runs:
         ALLOWED_BOTS: ${{ inputs.allowed_bots }}
         ALLOW_FORK_PRS: ${{ inputs.allow_fork_prs }}
         TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+        BOT_NAME: ${{ inputs.bot_name }}
         REVIEW_STATE_DIR: ${{ runner.temp }}/claude-review
         BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
       run: |
