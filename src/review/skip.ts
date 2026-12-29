@@ -297,6 +297,7 @@ export function decideRun(input: DecideRunInput): GateDecision {
       ...gate,
       reason: "escalated",
       escalationOnly: true,
+      removeSubscriptionLabel: pr.labels.includes(config.subscriptionLabel),
     };
   }
   return {
