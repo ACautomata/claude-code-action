@@ -9,6 +9,7 @@ A general-purpose [Claude Code](https://claude.ai/code) action for GitHub PRs an
 - 🎯 **Intelligent Mode Detection**: Automatically selects the appropriate execution mode based on your workflow context—no configuration needed
 - 🤖 **Interactive Code Assistant**: Claude can answer questions about code, architecture, and programming
 - 🔍 **Code Review**: Analyzes PR changes and suggests improvements
+- 🔁 **Convergent Automated Code Review**: Set `review: true` for ledger-backed, round-capped PR review with inline `Important` findings, incremental re-review on push, and `@claude review` commands. See the [Automated Code Review guide](./docs/code-review.md)
 - ✨ **Code Implementation**: Can implement simple fixes, refactoring, and even new features
 - 💬 **PR/Issue Integration**: Works seamlessly with GitHub comments and PR reviews
 - 🛠️ **Flexible Tool Access**: Access to GitHub APIs and file operations (additional tools can be enabled via configuration)
@@ -48,8 +49,24 @@ Looking for specific automation patterns? Check our **[Solutions Guide](./docs/s
 
 Each solution includes complete working examples, configuration details, and expected outcomes.
 
+## 🔁 Automated Code Review
+
+Set `review: true` to enable convergent automated pull request review: a bounded number of rounds (default 3), a Review Ledger stored in a sticky summary comment, incremental closed-set re-review on later pushes, and escalation to a human at the round cap. Review is advisory (`observe`) by default; `enforce` fails only while open `Important` findings remain.
+
+```yaml
+- uses: ACautomata/claude-code-action@v2
+  with:
+    anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+    review: true
+```
+
+Copy [`examples/code-review.yml`](./examples/code-review.yml) for automatic `pull_request` review, [`examples/code-review-commands.yml`](./examples/code-review-commands.yml) for `@claude review` / `@claude review always` / `@claude review stop` commands, and [`examples/REVIEW.md`](./examples/REVIEW.md) for base-branch review rules. The full contract (inputs, outputs, verdict/exit codes, Review Ledger, `REVIEW.md`, security model, forks, and branch protection) is in the **[Automated Code Review guide](./docs/code-review.md)**.
+
+> **Branch protection:** if "Require conversation resolution before merging" is enabled and `review_post_inline` is `true` (the default), unresolved `Important` inline review threads block merging even in `observe` mode. Either turn that required setting off for advisory-only review or set `review_post_inline: false` to list findings only in the sticky summary issue comment (issue comments create no review threads).
+
 ## Documentation
 
+- **[Automated Code Review](./docs/code-review.md)** - **🔁 Review inputs, outputs, commands, and `REVIEW.md` rules**
 - **[Solutions Guide](./docs/solutions.md)** - **🎯 Ready-to-use automation patterns**
 - **[Migration Guide](./docs/migration-guide.md)** - **⭐ Upgrading from v0.x to v1.0**
 - [Setup Guide](./docs/setup.md) - Manual setup, custom GitHub apps, and security best practices
