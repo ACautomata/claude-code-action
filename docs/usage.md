@@ -92,6 +92,10 @@ jobs:
 | `plugin_marketplaces`            | Newline-separated list of Claude Code plugin marketplace Git URLs to install from (e.g., see example in workflow above). Marketplaces are added before plugin installation                                                             | No       | ""                          |
 | `plugins`                        | Newline-separated list of Claude Code plugin names to install (e.g., see example in workflow above). Plugins are installed before Claude Code execution                                                                                | No       | ""                          |
 
+### Automated Code Review inputs and outputs
+
+Setting `review: true` enables convergent automated pull request review. It adds eight inputs (`review` plus `review_mode`, `review_max_rounds`, `review_max_nits`, `review_post_inline`, `review_subscription_label`, `review_max_turns`, and `review_max_budget_usd`) and six outputs (`review_verdict`, `review_round`, `review_important_count`, `review_nit_count`, `review_suppressed_count`, and `review_ledger`). Without `review: true`, all existing behavior is unchanged and those outputs are empty. See the [Automated Code Review guide](./code-review.md) for defaults, verdict and exit codes, `@claude review` commands, the Review Ledger, `REVIEW.md` rules, and branch-protection guidance.
+
 ### Deprecated Inputs
 
 These inputs are deprecated and will be removed in a future version:

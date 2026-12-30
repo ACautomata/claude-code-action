@@ -173,6 +173,38 @@ inputs:
     description: "Newline-separated list of Claude Code plugin marketplace Git URLs to install from (e.g., 'https://github.com/user/marketplace1.git\nhttps://github.com/user/marketplace2.git')"
     required: false
     default: ""
+  review:
+    description: "Enable automated convergent pull request review (set to 'true'). When this is not 'true' every existing behavior is unchanged."
+    required: false
+    default: "false"
+  review_mode:
+    description: "Review gating mode: 'observe' (advisory; findings never fail the job) or 'enforce' (exit non-zero while Important findings remain open)."
+    required: false
+    default: "observe"
+  review_max_rounds:
+    description: "Maximum automatic review rounds before escalating and unsubscribing (positive integer)."
+    required: false
+    default: "3"
+  review_max_nits:
+    description: "Maximum Nits shown in the summary per review (0 hides them)."
+    required: false
+    default: "5"
+  review_post_inline:
+    description: "Post Important findings as inline review comments when 'true'; set 'false' to list everything in the summary only (no review threads)."
+    required: false
+    default: "true"
+  review_subscription_label:
+    description: "PR label marking a PR as subscribed to automatic incremental review on push."
+    required: false
+    default: "claude-review:auto"
+  review_max_turns:
+    description: "Maximum turns for one review run (passed as --max-turns)."
+    required: false
+    default: "30"
+  review_max_budget_usd:
+    description: "Optional per-run cost ceiling in USD (passed as --max-budget-usd when non-empty)."
+    required: false
+    default: ""
 
 outputs:
   conclusion:
@@ -193,6 +225,24 @@ outputs:
   session_id:
     description: "The Claude Code session ID that can be used with --resume to continue this conversation"
     value: ${{ steps.run.outputs.session_id }}
+  review_verdict:
+    description: "Review verdict: pass | fail | skipped | escalated | error"
+    value: ${{ steps.review-publish.outputs.review_verdict }}
+  review_round:
+    description: "Review round number represented by the latest Review Ledger"
+    value: ${{ steps.review-publish.outputs.review_round }}
+  review_important_count:
+    description: "Number of open Important findings after this review"
+    value: ${{ steps.review-publish.outputs.review_important_count }}
+  review_nit_count:
+    description: "Number of Nits shown in the summary for this review"
+    value: ${{ steps.review-publish.outputs.review_nit_count }}
+  review_suppressed_count:
+    description: "Cumulative suppressed findings (repeats + out-of-delta)"
+    value: ${{ steps.review-publish.outputs.review_suppressed_count }}
+  review_ledger:
+    description: "Compact JSON of the Review Ledger after this run: an empty ledger when no ledger was loaded (first review or a skip before loading), otherwise the loaded or updated ledger preserved on skips and runtime errors"
+    value: ${{ steps.review-publish.outputs.review_ledger }}
 
 runs:
   using: "composite"
@@ -283,8 +333,58 @@ runs:
         echo "/usr/bin" >> "$GITHUB_PATH"
         echo "/bin" >> "$GITHUB_PATH"
 
+    - name: Resolve review mode
+      id: review-mode
+      if: inputs.review == 'true'
+      shell: bash
+      env:
+        REVIEW_MODE_INPUT: ${{ inputs.review_mode }}
+      run: |
+        # Keep enforce even if prepare fails before writing its outputs; a
+        # missing output must not downgrade enforcement to observe.
+        mode=observe
+        normalized="$(printf '%s' "${REVIEW_MODE_INPUT:-}" \
+          | tr '[:upper:]' '[:lower:]' \
+          | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ "$normalized" = "enforce" ]; then
+          mode=enforce
+        fi
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Prepare Claude review
+      id: review-prepare
+      if: inputs.review == 'true'
+      continue-on-error: ${{ inputs.review == 'true' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token || github.token }}
+        REVIEW_MODE: ${{ inputs.review_mode }}
+        REVIEW_MAX_ROUNDS: ${{ inputs.review_max_rounds }}
+        REVIEW_MAX_NITS: ${{ inputs.review_max_nits }}
+        REVIEW_POST_INLINE: ${{ inputs.review_post_inline }}
+        REVIEW_SUBSCRIPTION_LABEL: ${{ inputs.review_subscription_label }}
+        REVIEW_MAX_TURNS: ${{ inputs.review_max_turns }}
+        REVIEW_MAX_BUDGET_USD: ${{ inputs.review_max_budget_usd }}
+        USER_CLAUDE_ARGS: ${{ inputs.claude_args }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+        ALLOWED_BOTS: ${{ inputs.allowed_bots }}
+        ALLOW_FORK_PRS: ${{ inputs.allow_fork_prs }}
+        TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+        BOT_NAME: ${{ inputs.bot_name }}
+        REVIEW_STATE_DIR: ${{ runner.temp }}/claude-review
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
+      run: |
+        exec bun --no-env-file \
+          --config="${GITHUB_ACTION_PATH}/bunfig.toml" \
+          --tsconfig-override="${GITHUB_ACTION_PATH}/tsconfig.json" \
+          run ${GITHUB_ACTION_PATH}/src/entrypoints/review-prepare.ts
+
     - name: Run Claude Code Action
       id: run
+      if: ${{ inputs.review != 'true' || steps.review-prepare.outputs.should_run == 'true' }}
+      continue-on-error: ${{ inputs.review == 'true' }}
       shell: bash
       run: |
         # Passes these on through a pipe, so that they are not in the environment of a
@@ -323,7 +423,7 @@ runs:
 
         # Prepare inputs
         MODE: ${{ inputs.mode }}
-        PROMPT: ${{ inputs.prompt }}
+        PROMPT: ${{ inputs.review == 'true' && steps.review-prepare.outputs.prompt || inputs.prompt }}
         TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
         ASSIGNEE_TRIGGER: ${{ inputs.assignee_trigger }}
         LABEL_TRIGGER: ${{ inputs.label_trigger }}
@@ -340,17 +440,17 @@ runs:
         INCLUDE_COMMENTS_BY_ACTOR: ${{ inputs.include_comments_by_actor }}
         EXCLUDE_COMMENTS_BY_ACTOR: ${{ inputs.exclude_comments_by_actor }}
         GITHUB_RUN_ID: ${{ github.run_id }}
-        USE_STICKY_COMMENT: ${{ inputs.use_sticky_comment }}
-        CLASSIFY_INLINE_COMMENTS: ${{ inputs.classify_inline_comments }}
+        USE_STICKY_COMMENT: ${{ inputs.review == 'true' && 'false' || inputs.use_sticky_comment }}
+        CLASSIFY_INLINE_COMMENTS: ${{ inputs.review == 'true' && 'false' || inputs.classify_inline_comments }}
         DEFAULT_WORKFLOW_TOKEN: ${{ github.token }}
-        USE_COMMIT_SIGNING: ${{ inputs.use_commit_signing }}
-        SSH_SIGNING_KEY: ${{ inputs.ssh_signing_key }}
+        USE_COMMIT_SIGNING: ${{ inputs.review == 'true' && 'false' || inputs.use_commit_signing }}
+        SSH_SIGNING_KEY: ${{ inputs.review != 'true' && inputs.ssh_signing_key || '' }}
         BOT_ID: ${{ inputs.bot_id }}
         BOT_NAME: ${{ inputs.bot_name }}
-        TRACK_PROGRESS: ${{ inputs.track_progress }}
-        INCLUDE_FIX_LINKS: ${{ inputs.include_fix_links }}
+        TRACK_PROGRESS: ${{ inputs.review == 'true' && 'false' || inputs.track_progress }}
+        INCLUDE_FIX_LINKS: ${{ inputs.review == 'true' && 'false' || inputs.include_fix_links }}
         ADDITIONAL_PERMISSIONS: ${{ inputs.additional_permissions }}
-        CLAUDE_ARGS: ${{ inputs.claude_args }}
+        CLAUDE_ARGS: ${{ inputs.review == 'true' && steps.review-prepare.outputs.claude_args || inputs.claude_args }}
         ALL_INPUTS: ${{ toJson(inputs) }}
 
         # Base-action inputs
@@ -453,6 +553,25 @@ runs:
           echo "DYLD_LIBRARY_PATH="
           echo "DYLD_FRAMEWORK_PATH="
         } >> "$GITHUB_ENV"
+
+    - name: Publish Claude review
+      id: review-publish
+      if: ${{ always() && inputs.review == 'true' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ steps.run.outputs.github_token || github.token }}
+        STRUCTURED_OUTPUT: ${{ steps.run.outputs.structured_output }}
+        REVIEW_RUN_CONCLUSION: ${{ steps.run.outputs.conclusion }}
+        REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}
+        REVIEW_STATE_DIR: ${{ runner.temp }}/claude-review
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
+      run: |
+        BUN_BIN="${GITHUB_ACTION_PATH}/bin/bun"
+        [ -x "$BUN_BIN" ] || BUN_BIN="bun"
+        exec "$BUN_BIN" --no-env-file \
+          --config="${GITHUB_ACTION_PATH}/bunfig.toml" \
+          --tsconfig-override="${GITHUB_ACTION_PATH}/tsconfig.json" \
+          run ${GITHUB_ACTION_PATH}/src/entrypoints/review-publish.ts
 
     - name: Cleanup SSH signing key
       if: always() && inputs.ssh_signing_key != ''
