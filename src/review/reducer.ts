@@ -1,3 +1,4 @@
+import { redactSecrets } from "../github/utils/sanitizer";
 import { aggregateSameClassInstancesStage } from "./aggregate";
 import {
   evaluateAnchorGate,
@@ -95,7 +96,10 @@ function truncateText(
   maxLength: number,
 ): string | undefined {
   if (value === undefined) return undefined;
-  return value.length <= maxLength ? value : `${value.slice(0, maxLength)}…`;
+  const redacted = redactSecrets(value);
+  return redacted.length <= maxLength
+    ? redacted
+    : `${redacted.slice(0, maxLength)}…`;
 }
 
 function anchorLinesForFinding(

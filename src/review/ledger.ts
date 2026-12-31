@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactSecrets } from "../github/utils/sanitizer";
 import { InstanceRefSchema } from "./schema";
 import {
   CATEGORIES,
@@ -304,7 +305,8 @@ function truncateField(
   max: number,
 ): string | undefined {
   if (value === undefined) return undefined;
-  return value.length <= max ? value : `${value.slice(0, max)}…`;
+  const redacted = redactSecrets(value);
+  return redacted.length <= max ? redacted : `${redacted.slice(0, max)}…`;
 }
 
 function severityRank(finding: LedgerFinding): number {
