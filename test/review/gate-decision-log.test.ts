@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { runPrepareReview } from "../../src/review/prepare-review";
+import {
+  formatGateDecisionLine,
+  runPrepareReview,
+} from "../../src/review/prepare-review";
 import {
   InMemoryGitHubPort,
   InMemoryGitPort,
@@ -19,6 +22,31 @@ function baseEnv(): Record<string, string> {
 }
 
 describe("prepare review gate decision logging", () => {
+  test("formatGateDecisionLine renders the documented Review gate decision contract", async () => {
+    const line = formatGateDecisionLine({
+      shouldRun: false,
+      reason: "error",
+    });
+    expect(line).toBe("Review gate decision: shouldRun=false reason=error");
+
+    const logs: string[] = [];
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: baseEnv(),
+      event: makeEventPayload({ action: "synchronize" }),
+      log: (message) => logs.push(message),
+    });
+    const emitted = logs.filter((entry) =>
+      entry.startsWith("Review gate decision:"),
+    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toBe(
+      formatGateDecisionLine({ shouldRun: false, reason: "unsubscribed" }),
+    );
+  });
+
   test("logs a clear shouldRun and reason line for an unsubscribed skip", async () => {
     const github = new InMemoryGitHubPort();
     github.pr = github.pr ? { ...github.pr, labels: [] } : github.pr;
@@ -159,6 +187,9 @@ describe("prepare review gate decision logging", () => {
       ]);
 
       expect(exitCode, `stdout:\n${stdout}\nstderr:\n${stderr}`).not.toBe(0);
+      expect(stdout).toContain(
+        formatGateDecisionLine({ shouldRun: false, reason: "error" }),
+      );
       expect(stdout).toContain("shouldRun=false");
       expect(stdout).toContain("reason=error");
       const outputs = Object.fromEntries(
