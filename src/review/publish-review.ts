@@ -1,3 +1,4 @@
+import { redactSecrets } from "../github/utils/sanitizer";
 import { parsePublishEnv } from "./config";
 import { evaluateFreshness } from "./freshness";
 import {
@@ -72,7 +73,7 @@ function buildOutputs(input: {
     review_suppressed_count: String(
       input.suppressedCount ?? suppressedTotal(input.ledger),
     ),
-    review_ledger: JSON.stringify(input.ledger),
+    review_ledger: redactSecrets(JSON.stringify(input.ledger)),
   };
 }
 
@@ -90,7 +91,7 @@ function resultForDisposition(
       suppressedCount: disposition.suppressedCount,
     }),
     exitCode: disposition.exitCode,
-    summary,
+    summary: redactSecrets(summary),
   };
 }
 
@@ -100,7 +101,7 @@ function describeError(error: unknown): string {
     if (typeof status === "number") return `HTTP ${status}`;
   }
   const message = error instanceof Error ? error.message : String(error);
-  return message.slice(0, 200);
+  return redactSecrets(message).slice(0, 200);
 }
 
 type CommentRec = {
@@ -516,7 +517,7 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
     return resultForDisposition(ledger, disposition, summary);
   }
 
-  if (publishEnv.runConclusion === "failure") {
+  if (publishEnv.runConclusion !== "success") {
     const ledger = state.ledgerBefore;
     const disposition = computeDispositionForLedger(ledger, mode, {
       outcome: "error",
@@ -525,7 +526,7 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
       ledger,
       disposition,
       formatErrorSummary(
-        "The Claude review run finished with conclusion failure.",
+        `The Claude review run did not succeed (conclusion: ${publishEnv.runConclusion || "missing"}).`,
       ),
     );
   }

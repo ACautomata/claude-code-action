@@ -42,6 +42,12 @@ import type {
   ReviewConfig,
 } from "./types";
 
+export function formatGateDecisionLine(
+  gate: Pick<GateDecision, "shouldRun" | "reason">,
+): string {
+  return `Review gate decision: shouldRun=${gate.shouldRun} reason=${gate.reason}`;
+}
+
 export interface ReviewEventInput {
   name: string;
   action?: string;
@@ -579,6 +585,9 @@ export async function runPrepareReview(
 ): Promise<PrepareResult> {
   const warnings: string[] = [];
   const log = deps.log ?? (() => {});
+  const logGateDecision = (gate: GateDecision): void => {
+    log(formatGateDecisionLine(gate));
+  };
   const env = deps.env;
 
   try {
@@ -605,14 +614,16 @@ export async function runPrepareReview(
   if (!configResult.ok) {
     warnings.push(configResult.configError);
     log(configResult.configError);
+    const gate = skeletonGate(configResult.reviewMode, "config-error", {
+      error: configResult.configError,
+    });
     await writeSkeleton(deps, {
       config: configResult.config,
-      gate: skeletonGate(configResult.reviewMode, "config-error", {
-        error: configResult.configError,
-      }),
+      gate,
       pr: fallbackPr,
       identity,
     });
+    logGateDecision(gate);
     return {
       outputs: {
         should_run: "false",
@@ -631,15 +642,17 @@ export async function runPrepareReview(
     reason: GateDecision["reason"],
     options: { command?: ReviewCommand; error?: string } = {},
   ): Promise<PrepareResult> => {
+    const gate = skeletonGate(config.mode, reason, {
+      error: options.error,
+      command: options.command,
+    });
     await writeSkeleton(deps, {
       config,
-      gate: skeletonGate(config.mode, reason, {
-        error: options.error,
-        command: options.command,
-      }),
+      gate,
       pr: fallbackPr,
       identity,
     });
+    logGateDecision(gate);
     return {
       outputs: {
         should_run: "false",
@@ -695,12 +708,14 @@ export async function runPrepareReview(
     const message = error instanceof Error ? error.message : String(error);
     warnings.push(message);
     log(message);
+    const gate = skeletonGate(config.mode, "error", { error: message });
     await writeSkeleton(deps, {
       config,
-      gate: skeletonGate(config.mode, "error", { error: message }),
+      gate,
       pr: fallbackPr,
       identity,
     });
+    logGateDecision(gate);
     return {
       outputs: {
         should_run: "false",
@@ -754,20 +769,22 @@ export async function runPrepareReview(
     const message = error instanceof Error ? error.message : String(error);
     warnings.push(message);
     log(message);
+    const gate = skeletonGate(config.mode, "error", {
+      headSha: pr.headSha,
+      baseRef: pr.baseRef,
+      rulesBranch,
+      error: message,
+    });
     await writeSkeleton(deps, {
       config,
-      gate: skeletonGate(config.mode, "error", {
-        headSha: pr.headSha,
-        baseRef: pr.baseRef,
-        rulesBranch,
-        error: message,
-      }),
+      gate,
       pr,
       ledgerBefore: ledger,
       rules,
       threadsBefore: threads,
       identity,
     });
+    logGateDecision(gate);
     return {
       outputs: {
         should_run: "false",
@@ -859,6 +876,7 @@ export async function runPrepareReview(
         identity,
       });
       await deps.store.write(errorState);
+      logGateDecision(errorState.gate);
       return {
         outputs: {
           should_run: "false",
@@ -913,6 +931,7 @@ export async function runPrepareReview(
     identity,
   });
   await deps.store.write(state);
+  logGateDecision(state.gate);
 
   return {
     outputs: {

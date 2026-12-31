@@ -61,4 +61,20 @@ describe("Public Comment Output Sanitization & Redaction", () => {
     expect(redactedComment).toContain("[REDACTED_ANTHROPIC_KEY]");
     expect(redactedComment).toContain("[REDACTED_AWS_KEY_ID]");
   });
+
+  it("redacts Zhipu GLM keys from public comment error blocks", () => {
+    const glmKey = "0123456789abcdef0123456789abcdef.A1b2C3d4E5f6G7h8";
+    const errorDetails = `Gateway 401 response: {"error":{"code":"401","message":"Invalid API key ${glmKey}"}}`;
+    const commentBody = `Action failed with error: ANTHROPIC_AUTH_TOKEN=${glmKey}`;
+
+    const redactedError = redactSecrets(errorDetails);
+    const redactedComment = redactSecrets(sanitizeContent(commentBody));
+
+    for (const output of [redactedError, redactedComment]) {
+      expect(output).toContain("[REDACTED_ZHIPU_KEY]");
+      expect(output).not.toContain(glmKey);
+      expect(output).not.toContain("0123456789abcdef0123456789abcdef");
+      expect(output).not.toContain("A1b2C3d4E5f6G7h8");
+    }
+  });
 });

@@ -5,9 +5,18 @@ import * as core from "@actions/core";
 import { $ } from "bun";
 import { isLfsConfigUnchanged } from "./lfs-config";
 
+// `$` otherwise keeps reading the environment from its first command, even if
+// `process.env` is later replaced. Pass the current environment explicitly, as
+// lfs-config.ts already does for its git calls.
+const currentEnv = () => ({ ...process.env });
+
 /** Git's output can hold file names, so it's logged through console. */
 async function git(...args: string[]): Promise<void> {
-  const result = await $`git ${args}`.quiet().nothrow();
+  const result = await $`git ${args}`
+    .env(currentEnv())
+    .cwd(process.cwd())
+    .quiet()
+    .nothrow();
   const output = `${result.stdout}${result.stderr}`.trim();
   if (output) console.log(output);
   if (result.exitCode !== 0) {
@@ -18,7 +27,11 @@ async function git(...args: string[]): Promise<void> {
 async function pushLfsObjects(branch: string): Promise<void> {
   let tracked: string;
   try {
-    tracked = await $`git lfs ls-files --name-only`.quiet().text();
+    tracked = await $`git lfs ls-files --name-only`
+      .env(currentEnv())
+      .cwd(process.cwd())
+      .quiet()
+      .text();
   } catch {
     return; // Git LFS isn't installed here
   }
@@ -112,8 +125,10 @@ export async function checkAndCommitOrDeleteBranch(
             // Scoped the same way as the staging below: if the restored config
             // is the only dirty entry there is no real work, and the branch
             // should be treated as empty rather than receiving a pure revert.
-            const gitStatus =
-              await $`git status --porcelain ${pathspecArgs}`.quiet();
+            const gitStatus = await $`git status --porcelain ${pathspecArgs}`
+              .env(currentEnv())
+              .cwd(process.cwd())
+              .quiet();
             const hasUncommittedChanges =
               gitStatus.stdout.toString().trim().length > 0;
 
