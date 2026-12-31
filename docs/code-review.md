@@ -353,6 +353,19 @@ relaxed: `created`, `issue.pull_request`, and command permission checks still
 apply, and prepare logs `Review gate input: event=<name> action=<action>` (never
 payload contents or secrets).
 
+Because the smoke job checks out and runs PR-head code (`uses: ./`) with
+`ANTHROPIC_API_KEY` and a write-scoped `GITHUB_TOKEN`, dispatching it requires a
+maintainer trust boundary beyond `confirm_test_pr`. A maintainer/admin applies
+the `review-smoke-approved` label, and the dispatcher supplies required input
+`expected_head_sha` (the full 40-character commit SHA the maintainer verified).
+Preflight requires `pr.labels` to include the label, checks that the actor of
+its latest `labeled` event has `admin` or `maintain` permission in this
+repository, and requires `expected_head_sha` to equal the PR's current `.head.sha`
+before any event file or `GITHUB_ENV` write. Checkout pins `ref` to
+`inputs.expected_head_sha` (never the live branch/pull ref), verifies
+`git rev-parse HEAD` matches before the model step, and keeps the post-run
+head-moved assertion against that recorded baseline.
+
 ### `pull_request` events
 
 The supported actions are `opened`, `ready_for_review`, `reopened`, and

@@ -10,16 +10,19 @@
 #      event has admin or maintain permission in this repository. If a maintainer
 #      removes and re-applies the label, only the latest labeled actor counts.
 #      Keep the label on the target PR and keep the PR open while it executes.
-#      Trust boundary: this workflow checks out the target PR head
-#      (`ref: refs/pull/<pr_number>/head`) and executes that head's code (`uses: ./`)
+#      Trust boundary: this workflow checks out the exact immutable commit SHA
+#      passed in `expected_head_sha` (which must equal the PR's current head SHA
+#      at preflight and the checked-out `git rev-parse HEAD` afterwards) and
+#      executes that commit's code (`uses: ./`)
 #      in a job where `ANTHROPIC_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) and a
 #      write-scoped `GITHUB_TOKEN` (`pull-requests: write`, `issues: write`) are
-#      available. Any commit pushed to that PR's branch therefore runs with access
-#      to those secrets. Never point it at an untrusted PR, or a PR whose branch
+#      available. Never point it at an untrusted PR, or a PR whose branch
 #      external/untrusted contributors can push to — use only a trusted dedicated
 #      test/sandbox PR maintained solely by trusted collaborators.
-#   2. Enter `pr_number` and check `confirm_test_pr`. Optionally switch
-#      `review_mode` to `enforce` to also verify enforce exit-code behavior.
+#   2. Enter `pr_number` and `expected_head_sha` (full 40-character commit SHA of
+#      the PR head the maintainer verified and approved), and check
+#      `confirm_test_pr`. Optionally switch `review_mode` to `enforce` to also
+#      verify enforce exit-code behavior.
 #   3. Requires repository secret `ANTHROPIC_API_KEY` and variable
 #      `ANTHROPIC_BASE_URL` (Zhipu GLM endpoint). Missing configuration,
 #      unconfirmed dispatch, cross-repository/draft/closed PRs, or a `skipped`/`error`
@@ -38,6 +41,10 @@ on:
     inputs:
       pr_number:
         description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, same-repository head and base); its head code runs with secrets"
+        required: true
+        type: string
+      expected_head_sha:
+        description: "Full 40-character commit SHA of the PR head approved for this run; preflight requires it to equal the PR's current head SHA and checkout verifies git HEAD matches it"
         required: true
         type: string
       confirm_test_pr:
@@ -103,6 +110,7 @@ jobs:
         shell: bash
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
           CONFIRM_TEST_PR: ${{ inputs.confirm_test_pr }}
           GH_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY_CHECK: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -117,6 +125,12 @@ jobs:
             echo "::error::pr_number must be a positive integer (got '$PR_NUMBER')."
             exit 1
           fi
+          expected_head_raw="${EXPECTED_HEAD_SHA:-}"
+          if [[ ! "$expected_head_raw" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::expected_head_sha must be a full 40-character hexadecimal commit SHA (got length ${#expected_head_raw})."
+            exit 1
+          fi
+          expected_head_sha_lc="${expected_head_raw,,}"
           if [ -z "${ANTHROPIC_API_KEY_CHECK:-}" ] || [ -z "${ANTHROPIC_BASE_URL_CHECK:-}" ]; then
             echo "::error::Review smoke is not configured: secret ANTHROPIC_API_KEY and variable ANTHROPIC_BASE_URL must both be set."
             exit 1
@@ -161,6 +175,15 @@ jobs:
           fi
           if [ "$state" != "open" ] || [ "$draft" = "true" ]; then
             echo "::error::PR #$PR_NUMBER must be an open, non-draft PR (state=$state, draft=$draft); draft PRs are skipped by review."
+            exit 1
+          fi
+
+          # Bind approval to an immutable commit before writing any snapshot,
+          # event payload, or GITHUB_ENV entry: the branch must not have advanced
+          # past expected_head_sha since the maintainer approved it.
+          pr_head_sha=$(jq -r '.head.sha // ""' <<<"$pr_json" 2>/dev/null || true)
+          if [[ ! "$pr_head_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$pr_head_sha" != "$expected_head_sha_lc" ]; then
+            echo "::error::expected_head_sha does not match PR #$PR_NUMBER current head SHA (expected prefix ${expected_head_sha_lc:0:7}, current prefix ${pr_head_sha:0:7}). Re-read the PR head, confirm maintainer approval for that commit, and re-run."
             exit 1
           fi
 
@@ -358,9 +381,29 @@ jobs:
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: refs/pull/${{ inputs.pr_number }}/head
+          # Preflight verified expected_head_sha equals PR head SHA (40 hex only).
+          ref: ${{ inputs.expected_head_sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify checkout matches expected head SHA
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          expected_sha="${EXPECTED_HEAD_SHA:-}"
+          if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::expected_head_sha is not a 40-character hexadecimal commit SHA at checkout verification."
+            exit 1
+          fi
+          expected_sha="${expected_sha,,}"
+          actual_head=$(git rev-parse HEAD)
+          if [ "$actual_head" != "$expected_sha" ]; then
+            echo "::error::Checkout HEAD $actual_head differs from expected_head_sha $expected_sha; refusing to run model steps."
+            exit 1
+          fi
+          echo "Checkout verified at expected commit $actual_head."
 
       - name: Claude Code Review (root action.yml review:true)
         id: review

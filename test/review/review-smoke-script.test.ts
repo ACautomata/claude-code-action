@@ -302,6 +302,7 @@ function createSmokeEnv(options?: {
       GITHUB_RUN_ID: "123456789",
       GH_TOKEN: GH_TOKEN_PLACEHOLDER,
       PR_NUMBER,
+      EXPECTED_HEAD_SHA: HEAD_SHA,
       CONFIRM_TEST_PR: "true",
       ANTHROPIC_API_KEY_CHECK: "anthropic-key-must-not-leak-123",
       ANTHROPIC_BASE_URL_CHECK: "https://glm.example.invalid/api/anthropic",
@@ -821,6 +822,188 @@ writeFileSync(process.env.DRIVER_OUT, JSON.stringify({
         "cross-repository fork PRs are not allowed in review smoke",
       );
       expect(combined).toContain("someone-else/claude-code-action");
+    });
+  });
+
+  describe("expected_head_sha immutable checkout binding", () => {
+    function expectNoEventOrEnv(envInfo: SmokeEnv) {
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+      ).toBe(false);
+      expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-head-before.sha")),
+      ).toBe(false);
+    }
+
+    test("rejects a valid 40-hex expected_head_sha that differs from current PR .head.sha before snapshot/event/env writes", () => {
+      const envInfo = createSmokeEnv();
+      const differentSha = "f".repeat(40);
+      const result = runScript(
+        envInfo.preflight.run,
+        { ...envInfo.baseEnv, EXPECTED_HEAD_SHA: differentSha },
+        envInfo.dir,
+      );
+      const combined = result.stdout + result.stderr;
+      expect(result.exitCode).toBe(1);
+      expect(combined).toContain("::error::");
+      expect(combined).toContain("expected_head_sha");
+      expect(combined).not.toContain("Preflight OK");
+      expect(combined).not.toContain(GH_TOKEN_PLACEHOLDER);
+      expect(combined).not.toContain("anthropic-key-must-not-leak-123");
+      expectNoEventOrEnv(envInfo);
+    });
+
+    test.each([
+      "",
+      "abc123",
+      HEAD_SHA.slice(0, 39),
+      `${HEAD_SHA}0`,
+      "g".repeat(40),
+      "main",
+      `refs/pull/${PR_NUMBER}/head`,
+      `${HEAD_SHA.slice(0, 39)}$`,
+    ])(
+      "rejects malformed expected_head_sha %p before any gh call",
+      (badSha) => {
+        const envInfo = createSmokeEnv();
+        const result = runScript(
+          envInfo.preflight.run,
+          { ...envInfo.baseEnv, EXPECTED_HEAD_SHA: badSha },
+          envInfo.dir,
+        );
+        const combined = result.stdout + result.stderr;
+        expect(result.exitCode).toBe(1);
+        expect(combined).toContain("::error::");
+        expect(combined).toContain("expected_head_sha");
+        expect(existsSync(join(envInfo.fixtures, "gh-calls.log"))).toBe(false);
+        expectNoEventOrEnv(envInfo);
+      },
+    );
+
+    test("rejects unset EXPECTED_HEAD_SHA and rejects when PR .head.sha field itself is not a full SHA", () => {
+      const unsetEnv = createSmokeEnv();
+      const unsetResult = runScript(
+        unsetEnv.preflight.run,
+        { ...unsetEnv.baseEnv, EXPECTED_HEAD_SHA: "" },
+        unsetEnv.dir,
+      );
+      expect(unsetResult.exitCode).toBe(1);
+      expectNoEventOrEnv(unsetEnv);
+
+      const envInfo = createSmokeEnv();
+      const prPath = join(envInfo.fixtures, "pr.json");
+      const pr = JSON.parse(readFileSync(prPath, "utf8"));
+      pr.head.sha = "abc123";
+      writeFileSync(prPath, JSON.stringify(pr));
+      const result = runPreflight(envInfo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout + result.stderr).toContain("::error::");
+      expectNoEventOrEnv(envInfo);
+    });
+
+    test("normalizes uppercase hex input of the same SHA to the lowercase API head SHA", () => {
+      const envInfo = createSmokeEnv();
+      const result = runScript(
+        envInfo.preflight.run,
+        { ...envInfo.baseEnv, EXPECTED_HEAD_SHA: HEAD_SHA.toUpperCase() },
+        envInfo.dir,
+      );
+      expect(
+        result.exitCode,
+        `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+      ).toBe(0);
+      expect(result.stdout).toContain("Preflight OK");
+    });
+
+    test("workflow checks out the immutable expected_head_sha and verifies git HEAD before model steps", () => {
+      const workflow = YAML.parse(
+        readFileSync(join(root, ".github/workflows/review-smoke.yml"), "utf8"),
+      ) as Record<string, any>;
+      const input = workflow.on.workflow_dispatch.inputs.expected_head_sha;
+      expect(input).toMatchObject({ required: true, type: "string" });
+
+      const steps = workflow.jobs["review-smoke"].steps as WorkflowStep[];
+      const names = steps.map((s) => s.name);
+      const checkoutIdx = names.indexOf("Checkout pull request head");
+      const verifyIdx = names.indexOf(
+        "Verify checkout matches expected head SHA",
+      );
+      const reviewIdx = names.indexOf(
+        "Claude Code Review (root action.yml review:true)",
+      );
+      expect(checkoutIdx).toBeGreaterThanOrEqual(0);
+      expect(verifyIdx).toBeGreaterThan(checkoutIdx);
+      expect(reviewIdx).toBeGreaterThan(verifyIdx);
+
+      const checkout = steps[checkoutIdx]!;
+      expect(checkout.with.ref).toBe("${{ inputs.expected_head_sha }}");
+      expect(String(checkout.with.ref)).not.toContain("refs/pull/");
+      expect(String(checkout.with["persist-credentials"])).toBe("false");
+
+      const review = steps[reviewIdx]!;
+      // Model step keeps default success() gating (no always()), so a failed
+      // checkout verification prevents it from running.
+      expect(String(review.if ?? "")).not.toContain("always()");
+
+      const preflightEnv = steps.find((s) =>
+        s.name?.startsWith("Validate dispatch"),
+      )!.env;
+      expect(preflightEnv.EXPECTED_HEAD_SHA).toBe(
+        "${{ inputs.expected_head_sha }}",
+      );
+    });
+
+    test("checkout verification script passes on exact git HEAD and blocks the model step on mismatch", () => {
+      const envInfo = createSmokeEnv();
+      const workflow = YAML.parse(
+        readFileSync(join(root, ".github/workflows/review-smoke.yml"), "utf8"),
+      ) as Record<string, any>;
+      const steps = workflow.jobs["review-smoke"].steps as WorkflowStep[];
+      const verify = steps.find(
+        (s) => s.name === "Verify checkout matches expected head SHA",
+      )!;
+      expect(verify).toBeDefined();
+      expect(String(verify.run)).not.toContain("${{");
+      expect(verify.env.EXPECTED_HEAD_SHA).toBe(
+        "${{ inputs.expected_head_sha }}",
+      );
+
+      writeFileSync(
+        join(envInfo.binDir, "git"),
+        '#!/usr/bin/env bash\nif [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ]; then printf "%s\\n" "$FAKE_GIT_HEAD"; else exit 2; fi\n',
+        { mode: 0o755 },
+      );
+      chmodSync(join(envInfo.binDir, "git"), 0o755);
+
+      const modelMarker = join(envInfo.dir, "model-step-ran");
+      const chained = `${verify.run}\ntouch "${modelMarker}"\n`;
+
+      const ok = runScript(
+        chained,
+        {
+          ...envInfo.baseEnv,
+          EXPECTED_HEAD_SHA: HEAD_SHA,
+          FAKE_GIT_HEAD: HEAD_SHA,
+        },
+        envInfo.dir,
+      );
+      expect(ok.exitCode).toBe(0);
+      expect(existsSync(modelMarker)).toBe(true);
+
+      rmSync(modelMarker);
+      const mismatch = runScript(
+        chained,
+        {
+          ...envInfo.baseEnv,
+          EXPECTED_HEAD_SHA: HEAD_SHA,
+          FAKE_GIT_HEAD: "f".repeat(40),
+        },
+        envInfo.dir,
+      );
+      expect(mismatch.exitCode).toBe(1);
+      expect(mismatch.stdout + mismatch.stderr).toContain("::error::");
+      expect(existsSync(modelMarker)).toBe(false);
     });
   });
 
