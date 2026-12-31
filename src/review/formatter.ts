@@ -1,3 +1,4 @@
+import { redactSecrets } from "../github/utils/sanitizer";
 import {
   buildEscalationSummary,
   formatEscalationSection,
@@ -92,16 +93,21 @@ export function escapeHtml(text: string): string {
 }
 
 export function sanitizeContent(text: string, maxLength = 4000): string {
-  const cleaned = text
+  // Redact before stripping control characters (so ANSI boundaries still
+  // match) and before truncating (so a mid-token slice cannot leak a fragment).
+  const cleaned = redactSecrets(text).replace(
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
+    "",
+  );
   const truncated =
     cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned;
   return escapeHtml(truncated);
 }
 
 function truncateLine(text: string, maxLength: number): string {
-  const firstLine = text.split("\n")[0] ?? "";
+  const redacted = redactSecrets(text);
+  const firstLine = redacted.split("\n")[0] ?? "";
   return firstLine.length > maxLength
     ? `${firstLine.slice(0, maxLength)}…`
     : firstLine;
@@ -491,7 +497,7 @@ export function formatEscalationStickyComment(
 }
 
 export function formatErrorSummary(reason: string): string {
-  return `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${reason}\n\nNo review comments were posted.`;
+  return `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${redactSecrets(reason)}\n\nNo review comments were posted.`;
 }
 
 export function formatHeadUnavailableSummary(): string {
@@ -517,7 +523,7 @@ export function formatSkipSummary(reason: string, ledger: Ledger): string {
     "",
     "**Verdict:** \`skipped\`",
     "",
-    formatSkippedSummary(reason),
+    formatSkippedSummary(redactSecrets(reason)),
     "",
     `Round: ${ledger.round} · Open Important: ${openImportantCount(ledger)}`,
     "",

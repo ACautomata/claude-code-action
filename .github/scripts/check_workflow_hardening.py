@@ -4,6 +4,7 @@
 Claude Code action, or when it or a local action it uses mentions ANTHROPIC_FEDERATION_RULE_ID.
 """
 
+import argparse
 import json
 import pathlib
 import re
@@ -209,6 +210,19 @@ def predates_auto_mode(model: str) -> bool:
     return (int(major), int(minor or 0)) < AUTO_MODE_MIN_VERSION
 
 
+def check_resolved_models(models: list[str]) -> list[str]:
+    """Errors for resolved model values (such as vars.ANTHROPIC_MODEL) that predate auto mode."""
+    errors = []
+    for model in models:
+        if predates_auto_mode(model):
+            errors.append(
+                f"Resolved model '{model}' is older than auto mode requires: it falls back "
+                f"to the default permission mode, with no safety review. Use claude-opus-4-6 "
+                f"or a newer model (or a gateway model ID). {HELP}"
+            )
+    return errors
+
+
 def settings_text(value) -> str | None:
     """The settings JSON a 'settings' value stands for: the value itself, or the contents of
     the file it names when it is a path inside the repository. None when it names a path
@@ -310,6 +324,18 @@ def check_policy() -> list[str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Check workflows that call Claude and resolved model values for auto mode."
+    )
+    parser.add_argument(
+        "--resolved-model",
+        action="append",
+        default=[],
+        metavar="MODEL",
+        help="Resolved model value (for example vars.ANTHROPIC_MODEL) to check with the same "
+        "auto-mode minimum-version rule; repeatable and run alongside the workflow checks.",
+    )
+    args = parser.parse_args()
     if not WORKFLOW_DIR.is_dir():
         stop(f"{WORKFLOW_DIR} not found. Run this check from the repository root.")
     errors = []
@@ -324,6 +350,7 @@ def main() -> int:
             errors.extend(check_job(path.name, job_id, job, workflow.get("env") or {}))
     if checked:
         errors.extend(check_policy())
+    errors.extend(check_resolved_models(args.resolved_model))
     for error in errors:
         print(f"::error::{error}")
     if errors:

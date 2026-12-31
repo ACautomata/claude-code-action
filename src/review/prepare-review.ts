@@ -42,6 +42,12 @@ import type {
   ReviewConfig,
 } from "./types";
 
+export function formatGateDecisionLine(
+  gate: Pick<GateDecision, "shouldRun" | "reason">,
+): string {
+  return `Review gate decision: shouldRun=${gate.shouldRun} reason=${gate.reason}`;
+}
+
 export interface ReviewEventInput {
   name: string;
   action?: string;
@@ -580,9 +586,7 @@ export async function runPrepareReview(
   const warnings: string[] = [];
   const log = deps.log ?? (() => {});
   const logGateDecision = (gate: GateDecision): void => {
-    log(
-      `Review gate decision: shouldRun=${gate.shouldRun} reason=${gate.reason}`,
-    );
+    log(formatGateDecisionLine(gate));
   };
   const env = deps.env;
 
@@ -664,6 +668,9 @@ export async function runPrepareReview(
   const eventName = deps.event.name;
   const payload = asRecord(deps.event.payload);
   const eventAction = deps.event.action ?? asStringOrUndefined(payload.action);
+  const logEventName = eventName.replace(/[\r\n]+/g, " ");
+  const logEventAction = (eventAction ?? "unset").replace(/[\r\n]+/g, " ");
+  log(`Review gate input: event=${logEventName} action=${logEventAction}`);
 
   let command: ReviewCommand | null = null;
   let issueIsPullRequest: boolean | undefined;

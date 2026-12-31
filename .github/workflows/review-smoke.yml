@@ -2,28 +2,44 @@
 # (review-prepare -> Claude run -> review-publish -> verdict/exit-code contract).
 #
 # How to run (maintainers only; Actions -> Review Smoke -> Run workflow):
-#   1. Pick an open, non-draft, non-fork, trusted dedicated test/sandbox PR in this
-#      repository. Keep the target PR open while the run executes.
-#      Trust boundary: this workflow checks out the target PR head
-#      (`ref: refs/pull/<pr_number>/head`) and executes that head's code (`uses: ./`)
+#   1. Pick an open, non-draft, same-repository branch PR (head and base full_name
+#      both equal this repository; this repo being itself a fork is fine) that is a
+#      trusted dedicated test/sandbox PR. A maintainer/admin must apply the
+#      `review-smoke-approved` label to that PR: preflight verifies both that the
+#      label is currently on the PR and that the actor of its latest `labeled`
+#      event has admin or maintain permission in this repository. If a maintainer
+#      removes and re-applies the label, only the latest labeled actor counts.
+#      Label approval is bound to the expected head commit: preflight requires the
+#      latest `labeled` event's GitHub timestamp (`created_at`) to be strictly later
+#      than the expected head commit's GitHub committer timestamp. An ordinary
+#      push therefore requires a maintainer/admin to remove and re-apply
+#      `review-smoke-approved` afterwards (only normal push-invalidation semantics,
+#      not protection against forged git commit timestamps). Keep the label on the
+#      target PR and keep the PR open while it executes.
+#      Trust boundary: this workflow checks out the exact immutable commit SHA
+#      passed in `expected_head_sha` (which must equal the PR's current head SHA
+#      at preflight and the checked-out `git rev-parse HEAD` afterwards) and
+#      executes that commit's code (`uses: ./`)
 #      in a job where `ANTHROPIC_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) and a
 #      write-scoped `GITHUB_TOKEN` (`pull-requests: write`, `issues: write`) are
-#      available. Any commit pushed to that PR's branch therefore runs with access
-#      to those secrets. Never point it at an untrusted PR, or a PR whose branch
+#      available. Never point it at an untrusted PR, or a PR whose branch
 #      external/untrusted contributors can push to — use only a trusted dedicated
 #      test/sandbox PR maintained solely by trusted collaborators.
-#   2. Enter `pr_number` and check `confirm_test_pr`. Optionally switch
-#      `review_mode` to `enforce` to also verify enforce exit-code behavior.
+#   2. Enter `pr_number` and `expected_head_sha` (full 40-character commit SHA of
+#      the PR head the maintainer verified and approved), and check
+#      `confirm_test_pr`. Optionally switch `review_mode` to `enforce` to also
+#      verify enforce exit-code behavior.
 #   3. Requires repository secret `ANTHROPIC_API_KEY` and variable
 #      `ANTHROPIC_BASE_URL` (Zhipu GLM endpoint). Missing configuration,
-#      unconfirmed dispatch, fork/draft/closed PRs, or a `skipped`/`error`
+#      unconfirmed dispatch, cross-repository/draft/closed PRs, or a `skipped`/`error`
 #      review verdict all fail the job with an explicit ::error:: message.
 #   4. Acceptance is a completed published review (`pass`, `fail`, or
 #      `escalated` verdict with round >= 1) whose sticky Review Ledger exists on
 #      the current PR head for this run. In `observe` findings never block, so
-#      the review step must succeed; in `enforce`, a non-zero `fail` or open
-#      `escalated` findings gate is still a smoke pass, while runtime or config
-#      errors and `skipped`/`error` verdicts always fail the smoke.
+#      the review step must succeed; in `enforce`, a `fail` or open `escalated`
+#      findings verdict must exit non-zero (outcome `success` with open Important
+#      fails the smoke, while a non-zero findings gate is a smoke pass), and
+#      runtime or config errors and `skipped`/`error` verdicts always fail.
 
 name: Review Smoke
 
@@ -31,7 +47,11 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, non-fork); its head code runs with secrets"
+        description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, same-repository head and base); its head code runs with secrets"
+        required: true
+        type: string
+      expected_head_sha:
+        description: "Full 40-character commit SHA of the PR head approved for this run; preflight requires it to equal the PR's current head SHA and checkout verifies git HEAD matches it"
         required: true
         type: string
       confirm_test_pr:
@@ -61,6 +81,9 @@ jobs:
     # This job calls Claude, so it runs on GitHub's egress-firewall runner, which
     # filters the job's outbound network traffic (allow list: .github/egress-firewall.yaml).
     runs-on: ubuntu-24.04-firewall
+    # Bound firewall-runner occupancy below GitHub's 6-hour default: API_TIMEOUT_MS
+    # allows 50 minutes and the review step uses continue-on-error.
+    timeout-minutes: 90
     permissions:
       contents: read # checkout and read REVIEW.md from the base/default branch
       pull-requests: write # inline review comments and resolving own threads
@@ -69,20 +92,32 @@ jobs:
       # Anthropic-compatible endpoint (Zhipu GLM maps claude-* model names server-side)
       ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
-      # Route opus/fable to GLM-5.4 and the rest (sonnet/haiku/auto-mode classifier) to GLM-5.3-Flash
-      ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4[1m]"
-      ANTHROPIC_DEFAULT_FABLE_MODEL: "glm-5.4[1m]"
-      ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
-      CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
+      # Model routing and classifier from repository variables (forwarded by ./ action.yml).
+      ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.ANTHROPIC_DEFAULT_OPUS_MODEL }}
+      ANTHROPIC_DEFAULT_FABLE_MODEL: ${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}
+      ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.ANTHROPIC_DEFAULT_SONNET_MODEL }}
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.ANTHROPIC_DEFAULT_HAIKU_MODEL }}
+      CLAUDE_CODE_AUTO_MODE_MODEL: ${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}
+      # Temporary client-side auto-mode classifier switch: the GLM gateway lacks
+      # server-side safeguard verdicts. This switch expires officially after
+      # 2027-02-16; tracked in
+      # https://github.com/ACautomata/claude-code-action/issues/38. Long term,
+      # either the gateway must support server safeguard verdicts or this
+      # workflow must rely on minimal pre-approved rules (allowedTools /
+      # permissions.allow). `--permission-mode auto` below stays unchanged.
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
       API_TIMEOUT_MS: "3000000"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      # GitHub's ScriptHandler resets GITHUB_EVENT_* from the github context for
+      # run steps. Preflight exports REVIEW_EVENT_NAME and REVIEW_EVENT_PATH via
+      # GITHUB_ENV instead; composite steps forward them and restore GITHUB_*.
     steps:
       - name: Validate dispatch, secrets, and target PR; write event payload
         shell: bash
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
           CONFIRM_TEST_PR: ${{ inputs.confirm_test_pr }}
           GH_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY_CHECK: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -97,6 +132,12 @@ jobs:
             echo "::error::pr_number must be a positive integer (got '$PR_NUMBER')."
             exit 1
           fi
+          expected_head_raw="${EXPECTED_HEAD_SHA:-}"
+          if [[ ! "$expected_head_raw" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::expected_head_sha must be a full 40-character hexadecimal commit SHA (got length ${#expected_head_raw})."
+            exit 1
+          fi
+          expected_head_sha_lc="${expected_head_raw,,}"
           if [ -z "${ANTHROPIC_API_KEY_CHECK:-}" ] || [ -z "${ANTHROPIC_BASE_URL_CHECK:-}" ]; then
             echo "::error::Review smoke is not configured: secret ANTHROPIC_API_KEY and variable ANTHROPIC_BASE_URL must both be set."
             exit 1
@@ -131,15 +172,119 @@ jobs:
           fi
           head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
           base_repo=$(jq -r '.base.repo.full_name // ""' <<<"$pr_json")
-          head_fork=$(jq -r '.head.repo.fork // false' <<<"$pr_json")
           state=$(jq -r '.state // ""' <<<"$pr_json")
           draft=$(jq -r '.draft // false' <<<"$pr_json")
-          if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$base_repo" != "$GITHUB_REPOSITORY" ] || [ "$head_fork" = "true" ]; then
-            echo "::error::PR #$PR_NUMBER is from a fork or external base ($head_repo -> $base_repo); review smoke only runs on non-fork PRs in $GITHUB_REPOSITORY."
+          # Boundary is exact head/base repository equality, not the repo-level
+          # `fork` flag: inside a forked repository every branch PR has fork=true.
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$base_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::PR #$PR_NUMBER must have both head and base in $GITHUB_REPOSITORY (head_repo=$head_repo, base_repo=$base_repo); cross-repository fork PRs are not allowed in review smoke."
             exit 1
           fi
           if [ "$state" != "open" ] || [ "$draft" = "true" ]; then
             echo "::error::PR #$PR_NUMBER must be an open, non-draft PR (state=$state, draft=$draft); draft PRs are skipped by review."
+            exit 1
+          fi
+
+          # Bind approval to an immutable commit before writing any snapshot,
+          # event payload, or GITHUB_ENV entry: the branch must not have advanced
+          # past expected_head_sha since the maintainer approved it.
+          pr_head_sha=$(jq -r '.head.sha // ""' <<<"$pr_json" 2>/dev/null || true)
+          if [[ ! "$pr_head_sha" =~ ^[0-9a-f]{40}$ ]] || [ "$pr_head_sha" != "$expected_head_sha_lc" ]; then
+            echo "::error::expected_head_sha does not match PR #$PR_NUMBER current head SHA (expected prefix ${expected_head_sha_lc:0:7}, current prefix ${pr_head_sha:0:7}). Re-read the PR head, confirm maintainer approval for that commit, and re-run."
+            exit 1
+          fi
+
+          # Maintainer trust boundary for a trusted dedicated test PR: label
+          # presence alone is insufficient because any write user can add labels.
+          # Require the dedicated label on the PR AND verify that the actor of its
+          # most recent labeled event has admin or maintain permission here.
+          trust_label="review-smoke-approved"
+          has_trust_label=$(jq --arg label "$trust_label" '[.labels[]? | .name? // empty] | index($label) != null' <<<"$pr_json" 2>/dev/null || true)
+          if [ "$has_trust_label" != "true" ]; then
+            echo "::error::Review smoke requires label '$trust_label' on trusted dedicated test PR #$PR_NUMBER (applied by a maintainer/admin). Add the label as a maintainer and re-run."
+            exit 1
+          fi
+          label_events_json=""
+          for attempt in 1 2 3; do
+            if label_events_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/events?per_page=100" 2>/dev/null); then
+              break
+            fi
+            label_events_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$label_events_json" ]; then
+            echo "::error::Could not load issue events for trusted dedicated test PR #$PR_NUMBER to verify who applied '$trust_label'."
+            exit 1
+          fi
+          label_actor=$(jq -r --arg label "$trust_label" '
+            [ (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+              | .[] | select(.event == "labeled" and (.label.name? == $label)) ]
+            | .[-1].actor.login // ""
+          ' <<<"$label_events_json" 2>/dev/null || true)
+          label_created_at=$(jq -r --arg label "$trust_label" '
+            [ (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+              | .[] | select(.event == "labeled" and (.label.name? == $label)) ]
+            | (.[-1].created_at? // "") | if type == "string" then . else "" end
+          ' <<<"$label_events_json" 2>/dev/null || true)
+          if [ -z "$label_actor" ] || ! [[ "$label_actor" =~ ^[A-Za-z0-9](-?[A-Za-z0-9])*$ ]]; then
+            echo "::error::Label '$trust_label' on trusted dedicated test PR #$PR_NUMBER has no valid latest labeled actor; refusing label presence alone."
+            exit 1
+          fi
+          label_perm_json=""
+          for attempt in 1 2 3; do
+            if label_perm_json=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$label_actor/permission" 2>/dev/null); then
+              break
+            fi
+            label_perm_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          label_perm=""
+          if [ -n "$label_perm_json" ]; then
+            label_perm=$(jq -r '.permission // ""' <<<"$label_perm_json" 2>/dev/null || true)
+          fi
+          case "$label_perm" in
+            admin|maintain) ;;
+            *)
+              echo "::error::Label '$trust_label' on trusted dedicated test PR #$PR_NUMBER was last applied by '$label_actor' (permission '${label_perm:-unknown}'), not a maintainer/admin. A maintainer/admin must remove and re-apply the label."
+              exit 1
+              ;;
+          esac
+
+          # Bind label freshness to the expected head commit: require the latest
+          # labeled event's GitHub created_at to be strictly later than the
+          # commit's committer timestamp. Portable jq fromdateiso8601 parsing
+          # (no GNU date dependency); missing/unparseable values fail closed.
+          commit_json=""
+          for attempt in 1 2 3; do
+            if commit_json=$(gh api "repos/$GITHUB_REPOSITORY/commits/$expected_head_sha_lc" 2>/dev/null); then
+              break
+            fi
+            commit_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$commit_json" ]; then
+            echo "::error::Could not load commit $expected_head_sha_lc for PR #$PR_NUMBER to verify label '$trust_label' freshness."
+            exit 1
+          fi
+          committer_date=$(jq -r '(.commit.committer.date? // "") | if type == "string" then . else "" end' <<<"$commit_json" 2>/dev/null || true)
+          commit_epoch=$(jq -rn --arg ts "$committer_date" '$ts | fromdateiso8601' 2>/dev/null || true)
+          if [[ ! "$commit_epoch" =~ ^[0-9]+$ ]]; then
+            echo "::error::Expected head commit $expected_head_sha_lc has a missing or invalid committer timestamp; refusing label approval (fail closed)."
+            exit 1
+          fi
+          label_epoch=$(jq -rn --arg ts "$label_created_at" '$ts | fromdateiso8601' 2>/dev/null || true)
+          if [[ ! "$label_epoch" =~ ^[0-9]+$ ]]; then
+            echo "::error::Latest '$trust_label' labeled event on PR #$PR_NUMBER has a missing or invalid created_at timestamp; a maintainer/admin must re-apply the label."
+            exit 1
+          fi
+          if [ "$label_epoch" -le "$commit_epoch" ]; then
+            echo "::error::Label '$trust_label' latest labeled timestamp ($label_created_at) is not strictly later than expected head commit committer timestamp ($committer_date). An ordinary push invalidates prior approval: a maintainer/admin must remove and re-apply '$trust_label' after the push."
             exit 1
           fi
 
@@ -273,14 +418,38 @@ jobs:
                 html_url: $commentHtmlUrl
               }
             }' > "$RUNNER_TEMP/review-smoke-event.json"
-          echo "Preflight OK: prepared @claude review event for non-fork PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
+          # Export event name and path on single lines (never payload contents).
+          # Custom REVIEW_EVENT_* names are not overwritten by ScriptHandler.
+          printf 'REVIEW_EVENT_NAME=%s\n' "issue_comment" >> "$GITHUB_ENV"
+          printf 'REVIEW_EVENT_PATH=%s\n' "$RUNNER_TEMP/review-smoke-event.json" >> "$GITHUB_ENV"
+          echo "Preflight OK: prepared @claude review event for same-repository PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
 
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: refs/pull/${{ inputs.pr_number }}/head
+          # Preflight verified expected_head_sha equals PR head SHA (40 hex only).
+          ref: ${{ inputs.expected_head_sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify checkout matches expected head SHA
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          expected_sha="${EXPECTED_HEAD_SHA:-}"
+          if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::expected_head_sha is not a 40-character hexadecimal commit SHA at checkout verification."
+            exit 1
+          fi
+          expected_sha="${expected_sha,,}"
+          actual_head=$(git rev-parse HEAD)
+          if [ "$actual_head" != "$expected_sha" ]; then
+            echo "::error::Checkout HEAD $actual_head differs from expected_head_sha $expected_sha; refusing to run model steps."
+            exit 1
+          fi
+          echo "Checkout verified at expected commit $actual_head."
 
       - name: Claude Code Review (root action.yml review:true)
         id: review
@@ -289,21 +458,20 @@ jobs:
         # non-zero and must not leave the job red when "Smoke PASSED" is logged.
         continue-on-error: true
         uses: ./
-        env:
-          # Override the process event for composite steps so review-prepare and
-          # run.ts see the synthetic issue_comment command above.
-          GITHUB_EVENT_NAME: issue_comment
-          GITHUB_EVENT_PATH: ${{ runner.temp }}/review-smoke-event.json
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           review: true
           review_mode: ${{ inputs.review_mode }}
+          # Preflight already restricts head/base full_name to GITHUB_REPOSITORY.
+          # Set allow_fork_prs so review-prepare does not refuse a same-repository
+          # branch PR as fork-refused when this repo itself has fork=true.
+          allow_fork_prs: true
           # Review mode appends its own read-only --allowedTools and built-in
           # REVIEW_DISALLOWED_TOOLS, and merges this --disallowedTools list.
           claude_args: |
             --permission-mode auto
-            --model "claude-opus-4-7"
+            ${{ vars.ANTHROPIC_MODEL != '' && format('--model "{0}"', vars.ANTHROPIC_MODEL) || '' }}
             --disallowedTools "Bash(gh pr merge:*),Bash(git push:*),Bash(git commit:*)"
 
       - name: Assert review completed and published
@@ -343,7 +511,7 @@ jobs:
             pass|fail|escalated)
               ;;
             skipped)
-              fail_smoke "Review smoke got verdict 'skipped' (action outcome=$ACTION_OUTCOME): no review ran. Check step summary and confirm the target PR is open, non-draft, non-fork, and dispatched by a write-access user."
+              fail_smoke "Review smoke got verdict 'skipped' (action outcome=$ACTION_OUTCOME): no review ran. Check step summary and confirm the target PR is open, non-draft, a same-repository branch PR, and dispatched by a write-access user."
               ;;
             *)
               fail_smoke "Review smoke got verdict '$VERDICT' (action outcome=$ACTION_OUTCOME): review did not produce a valid published conclusion. See the step summary."
@@ -359,6 +527,9 @@ jobs:
           # review-publish exited 1 (or skipped/cancelled when not completed).
           gate_exit_expected=false
           if [ "$ACTION_OUTCOME" = "success" ]; then
+            if [ "$REVIEW_MODE_INPUT" = "enforce" ] && { [ "$VERDICT" = "fail" ] || [ "$VERDICT" = "escalated" ]; } && [[ "$IMPORTANT_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+              fail_smoke "Review reported verdict '$VERDICT' with open Important count '$IMPORTANT_COUNT' in enforce mode but review step exited 0 (outcome=success); enforce findings gate did not fail the job as required."
+            fi
             gate_exit_expected=false
           elif [ "$ACTION_OUTCOME" = "failure" ] && [ "$REVIEW_MODE_INPUT" = "enforce" ]; then
             case "$VERDICT" in

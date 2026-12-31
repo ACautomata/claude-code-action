@@ -2,11 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { runPrepareReview } from "../../src/review/prepare-review";
+import {
+  formatGateDecisionLine,
+  runPrepareReview,
+} from "../../src/review/prepare-review";
+import type { ReviewEventInput } from "../../src/review/prepare-review";
 import {
   InMemoryGitHubPort,
   InMemoryGitPort,
   makeEventPayload,
+  makeIssueCommentEvent,
   MemoryStateStore,
 } from "./fakes";
 
@@ -19,6 +24,31 @@ function baseEnv(): Record<string, string> {
 }
 
 describe("prepare review gate decision logging", () => {
+  test("formatGateDecisionLine renders the documented Review gate decision contract", async () => {
+    const line = formatGateDecisionLine({
+      shouldRun: false,
+      reason: "error",
+    });
+    expect(line).toBe("Review gate decision: shouldRun=false reason=error");
+
+    const logs: string[] = [];
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: baseEnv(),
+      event: makeEventPayload({ action: "synchronize" }),
+      log: (message) => logs.push(message),
+    });
+    const emitted = logs.filter((entry) =>
+      entry.startsWith("Review gate decision:"),
+    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toBe(
+      formatGateDecisionLine({ shouldRun: false, reason: "unsubscribed" }),
+    );
+  });
+
   test("logs a clear shouldRun and reason line for an unsubscribed skip", async () => {
     const github = new InMemoryGitHubPort();
     github.pr = github.pr ? { ...github.pr, labels: [] } : github.pr;
@@ -39,6 +69,63 @@ describe("prepare review gate decision logging", () => {
     expect(decisionLines).toHaveLength(1);
     expect(decisionLines[0]).toContain("shouldRun=false");
     expect(decisionLines[0]).toContain("reason=unsubscribed");
+  });
+
+  test("logs Review gate input event and action without payload or secrets", async () => {
+    const commentLogs: string[] = [];
+    const commentEvent = makeIssueCommentEvent({
+      action: "edited",
+      body: "SECRET_BODY_DO_NOT_LOG",
+    });
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: { ...baseEnv(), GITHUB_TOKEN: "SECRET_TOKEN_DO_NOT_LOG" },
+      event: commentEvent,
+      log: (message) => commentLogs.push(message),
+    });
+    expect(commentLogs).toContain(
+      "Review gate input: event=issue_comment action=edited",
+    );
+
+    const prLogs: string[] = [];
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: baseEnv(),
+      event: makeEventPayload({ action: "opened" }),
+      log: (message) => prLogs.push(message),
+    });
+    expect(prLogs).toContain(
+      "Review gate input: event=pull_request action=opened",
+    );
+
+    const dispatchLogs: string[] = [];
+    const dispatchEvent: ReviewEventInput = {
+      name: "workflow_dispatch",
+      actor: "alice",
+      repository: "owner/repo",
+      payload: { inputs: { SECRET: "SECRET_INPUT_DO_NOT_LOG" } },
+    };
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: baseEnv(),
+      event: dispatchEvent,
+      log: (message) => dispatchLogs.push(message),
+    });
+    expect(dispatchLogs).toContain(
+      "Review gate input: event=workflow_dispatch action=unset",
+    );
+
+    for (const line of [...commentLogs, ...prLogs, ...dispatchLogs]) {
+      expect(line).not.toContain("SECRET_BODY_DO_NOT_LOG");
+      expect(line).not.toContain("SECRET_TOKEN_DO_NOT_LOG");
+      expect(line).not.toContain("SECRET_INPUT_DO_NOT_LOG");
+    }
   });
 
   test("logs a gate decision line on a run decision, config error and load failure", async () => {
@@ -159,6 +246,9 @@ describe("prepare review gate decision logging", () => {
       ]);
 
       expect(exitCode, `stdout:\n${stdout}\nstderr:\n${stderr}`).not.toBe(0);
+      expect(stdout).toContain(
+        formatGateDecisionLine({ shouldRun: false, reason: "error" }),
+      );
       expect(stdout).toContain("shouldRun=false");
       expect(stdout).toContain("reason=error");
       const outputs = Object.fromEntries(

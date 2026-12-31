@@ -1,5 +1,6 @@
 import * as core from "@actions/core";
 import { appendFile } from "node:fs/promises";
+import { redactSecrets } from "../github/utils/sanitizer";
 import { OctokitGitHubAdapter } from "../review/adapters/octokit-github";
 import { StateFileStore } from "../review/adapters/state-file";
 import { parsePublishEnv } from "../review/config";
@@ -46,9 +47,11 @@ async function main(): Promise<void> {
     });
     outputs = result.outputs;
     exitCode = result.exitCode;
-    summary = result.summary;
+    summary = redactSecrets(result.summary);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactSecrets(
+      error instanceof Error ? error.message : String(error),
+    );
     core.warning(`Review publishing failed unexpectedly: ${message}`);
     exitCode = 1;
     summary = `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${message.slice(0, 500)}`;

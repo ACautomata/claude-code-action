@@ -33,7 +33,13 @@ in `src/review/publish-review.ts`. Errors exit 1 in both modes; findings do not 
 `PR Review` (`claude-review.yml`, tag-style `/review-pr`) also runs automatically on non-fork
 `pull_request: opened`; `Review Smoke` (`review-smoke.yml`, root `action.yml` `review: true`) is
 dispatch-only. Manual runs of both workflows go through `workflow_dispatch` and require an
-explicit non-fork test PR `pr_number` and `confirm_test_pr: true`.
+explicit non-fork test PR `pr_number` and `confirm_test_pr: true`. Review Smoke also requires
+`expected_head_sha` (40-hex commit SHA equal to the PR's current head SHA): preflight checks it
+and checkout runs exactly that commit. The `review-smoke-approved` label must have been last
+applied (latest `labeled` event) by an `admin` or `maintain` (maintainer) collaborator, and its
+`labeled` timestamp must be strictly later than the expected head commit's committer timestamp.
+An ordinary push invalidates prior approval: a maintainer/admin must remove and re-apply
+`review-smoke-approved` after pushing before re-running Review Smoke.
 
 ## Things That Will Bite You
 
