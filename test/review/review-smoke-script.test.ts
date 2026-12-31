@@ -26,6 +26,8 @@ const root = join(import.meta.dir, "../..");
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
 const PR_NUMBER = "77";
 const REPO = "octo/repo";
+const TRUST_LABEL = "review-smoke-approved";
+const TRUST_LABEL_ACTOR = "maintainer-user";
 const GH_TOKEN_PLACEHOLDER = "gh-token-must-not-leak-9f8e7d";
 
 type WorkflowStep = Record<string, any>;
@@ -101,10 +103,25 @@ case "$endpoint" in
     fi
     ;;
   "repos/$GITHUB_REPOSITORY/collaborators/"*"/permission")
-    if [ -f "$GH_FIXTURE_DIR/actor-permission.json" ]; then
+    perm_user="\${endpoint#repos/$GITHUB_REPOSITORY/collaborators/}"
+    perm_user="\${perm_user%/permission}"
+    if [ -f "$GH_FIXTURE_DIR/user-permission-$perm_user.json" ]; then
+      cat "$GH_FIXTURE_DIR/user-permission-$perm_user.json"
+    elif [ -f "$GH_FIXTURE_DIR/actor-permission.json" ]; then
       cat "$GH_FIXTURE_DIR/actor-permission.json"
     else
       exit 1
+    fi
+    ;;
+  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/events"*)
+    events="[]"
+    if [ -f "$GH_FIXTURE_DIR/issue-events.json" ]; then
+      events="$(cat "$GH_FIXTURE_DIR/issue-events.json")"
+    fi
+    if [ "$slurp" -eq 1 ]; then
+      printf '[%s]\\n' "$events"
+    else
+      printf '%s\\n' "$events"
     fi
     ;;
   "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"*)
@@ -163,6 +180,9 @@ afterEach(() => {
 function createSmokeEnv(options?: {
   actor?: { login: string; id: number; type: string };
   authorAssociation?: string;
+  trustLabelPresent?: boolean;
+  labelEvents?: Array<Record<string, unknown>>;
+  labelActorPermission?: string;
 }): SmokeEnv {
   const dir = mkdtempSync(join(tmpdir(), "review-smoke-script-"));
   tempDirs.push(dir);
@@ -195,6 +215,18 @@ function createSmokeEnv(options?: {
       owner: { login: REPO.split("/")[0], id: 1001, type: ownerType },
     }),
   );
+  const labelPresent = options?.trustLabelPresent ?? true;
+  const labelEvents =
+    options?.labelEvents ??
+    (labelPresent
+      ? [
+          {
+            event: "labeled",
+            label: { name: TRUST_LABEL },
+            actor: { login: TRUST_LABEL_ACTOR },
+          },
+        ]
+      : []);
   writeFileSync(
     join(fixtures, "pr.json"),
     JSON.stringify({
@@ -204,7 +236,7 @@ function createSmokeEnv(options?: {
       state: "open",
       draft: false,
       user: { login: "pr-author", id: 2002, type: "User" },
-      labels: [],
+      labels: labelPresent ? [{ name: TRUST_LABEL, color: "1d76db" }] : [],
       author_association: "CONTRIBUTOR",
       created_at: "2026-12-30T10:00:00Z",
       updated_at: "2026-12-30T11:00:00Z",
@@ -238,8 +270,22 @@ function createSmokeEnv(options?: {
       : "[]",
   );
   writeFileSync(join(fixtures, "comments.json"), "[]");
+  writeFileSync(
+    join(fixtures, "issue-events.json"),
+    JSON.stringify(labelEvents),
+  );
+  const labelActorPermission = options?.labelActorPermission ?? "admin";
+  writeFileSync(
+    join(fixtures, `user-permission-${TRUST_LABEL_ACTOR}.json`),
+    JSON.stringify({
+      permission: labelActorPermission,
+      user: { login: TRUST_LABEL_ACTOR },
+    }),
+  );
 
   const steps = loadSmokeSteps();
+  const githubEnvFile = join(dir, "github-env");
+  writeFileSync(githubEnvFile, "");
   return {
     dir,
     binDir,
@@ -250,6 +296,7 @@ function createSmokeEnv(options?: {
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       GH_FIXTURE_DIR: fixtures,
       RUNNER_TEMP: runnerTemp,
+      GITHUB_ENV: githubEnvFile,
       GITHUB_REPOSITORY: REPO,
       GITHUB_ACTOR: actor.login,
       GITHUB_RUN_ID: "123456789",
@@ -423,6 +470,121 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
     expect(result.stdout + result.stderr).not.toContain(
       "anthropic-key-must-not-leak-123",
     );
+  });
+
+  describe("maintainer label trust boundary", () => {
+    test("rejects when the PR lacks review-smoke-approved and never exports an event or leaks secrets", () => {
+      const envInfo = createSmokeEnv({ trustLabelPresent: false });
+      const result = runPreflight(envInfo);
+      const combined = result.stdout + result.stderr;
+      expect(combined).toContain("::error::");
+      expect(combined).toContain(TRUST_LABEL);
+      expect(combined).not.toContain(GH_TOKEN_PLACEHOLDER);
+      expect(combined).not.toContain("anthropic-key-must-not-leak-123");
+      expect(result.exitCode).toBe(1);
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+      ).toBe(false);
+      expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+    });
+
+    test("rejects when a regular write collaborator last applied the label", () => {
+      const envInfo = createSmokeEnv({
+        labelEvents: [
+          {
+            event: "labeled",
+            label: { name: TRUST_LABEL },
+            actor: { login: TRUST_LABEL_ACTOR },
+          },
+        ],
+        labelActorPermission: "write",
+      });
+      const result = runPreflight(envInfo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout + result.stderr).toContain("::error::");
+      expect(result.stdout + result.stderr).toContain(TRUST_LABEL_ACTOR);
+      expect(result.stdout + result.stderr).toContain("write");
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+      ).toBe(false);
+      expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+    });
+
+    test.each(["maintain", "admin"])(
+      "accepts when a %s actor applied the label, even if the dispatcher differs",
+      (permission) => {
+        const envInfo = createSmokeEnv({
+          actor: { login: "write-dispatcher", id: 4242, type: "User" },
+          labelActorPermission: permission,
+        });
+        const result = runPreflight(envInfo);
+        expect(
+          result.exitCode,
+          `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+        ).toBe(0);
+        expect(result.stdout).toContain("Preflight OK");
+        expect(
+          existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+        ).toBe(true);
+      },
+    );
+
+    test("rejects a label re-applied by a write user after an admin removed or previously added it", () => {
+      const envInfo = createSmokeEnv({
+        labelEvents: [
+          {
+            event: "labeled",
+            label: { name: TRUST_LABEL },
+            actor: { login: TRUST_LABEL_ACTOR },
+          },
+          { event: "unlabeled", label: { name: TRUST_LABEL } },
+          {
+            event: "labeled",
+            label: { name: TRUST_LABEL },
+            actor: { login: "write-relabeler" },
+          },
+        ],
+      });
+      writeFileSync(
+        join(envInfo.fixtures, "user-permission-write-relabeler.json"),
+        JSON.stringify({ permission: "write" }),
+      );
+      const result = runPreflight(envInfo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout + result.stderr).toContain("write-relabeler");
+    });
+
+    test("ignores labeled events for other labels", () => {
+      const envInfo = createSmokeEnv({
+        trustLabelPresent: false,
+        labelEvents: [
+          {
+            event: "labeled",
+            label: { name: "bug" },
+            actor: { login: TRUST_LABEL_ACTOR },
+          },
+        ],
+      });
+      const result = runPreflight(envInfo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout + result.stderr).toContain(TRUST_LABEL);
+    });
+
+    test("rejects cross-repository head PRs even when the label was applied by an admin", () => {
+      const envInfo = createSmokeEnv({ labelActorPermission: "admin" });
+      const prPath = join(envInfo.fixtures, "pr.json");
+      const pr = JSON.parse(readFileSync(prPath, "utf8"));
+      pr.head.repo = { full_name: "attacker/fork", fork: true };
+      writeFileSync(prPath, JSON.stringify(pr));
+
+      const result = runPreflight(envInfo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout + result.stderr).toContain("attacker/fork");
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+      ).toBe(false);
+      expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+    });
   });
 });
 

@@ -3,7 +3,12 @@
 #
 # How to run (maintainers only; Actions -> Review Smoke -> Run workflow):
 #   1. Pick an open, non-draft, non-fork, trusted dedicated test/sandbox PR in this
-#      repository. Keep the target PR open while the run executes.
+#      repository. A maintainer/admin must apply the `review-smoke-approved`
+#      label to that PR: preflight verifies both that the label is currently on
+#      the PR and that the actor of its latest `labeled` event has admin or
+#      maintain permission in this repository. If a maintainer removes and
+#      re-applies the label, only the latest labeled actor counts. Keep the label
+#      on the target PR and keep the PR open while the run executes.
 #      Trust boundary: this workflow checks out the target PR head
 #      (`ref: refs/pull/<pr_number>/head`) and executes that head's code (`uses: ./`)
 #      in a job where `ANTHROPIC_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) and a
@@ -142,6 +147,61 @@ jobs:
             echo "::error::PR #$PR_NUMBER must be an open, non-draft PR (state=$state, draft=$draft); draft PRs are skipped by review."
             exit 1
           fi
+
+          # Maintainer trust boundary for a trusted dedicated test PR: label
+          # presence alone is insufficient because any write user can add labels.
+          # Require the dedicated label on the PR AND verify that the actor of its
+          # most recent labeled event has admin or maintain permission here.
+          trust_label="review-smoke-approved"
+          has_trust_label=$(jq --arg label "$trust_label" '[.labels[]? | .name? // empty] | index($label) != null' <<<"$pr_json" 2>/dev/null || true)
+          if [ "$has_trust_label" != "true" ]; then
+            echo "::error::Review smoke requires label '$trust_label' on trusted dedicated test PR #$PR_NUMBER (applied by a maintainer/admin). Add the label as a maintainer and re-run."
+            exit 1
+          fi
+          label_events_json=""
+          for attempt in 1 2 3; do
+            if label_events_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/events?per_page=100" 2>/dev/null); then
+              break
+            fi
+            label_events_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$label_events_json" ]; then
+            echo "::error::Could not load issue events for trusted dedicated test PR #$PR_NUMBER to verify who applied '$trust_label'."
+            exit 1
+          fi
+          label_actor=$(jq -r --arg label "$trust_label" '
+            [ (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+              | .[] | select(.event == "labeled" and (.label.name? == $label)) ]
+            | .[-1].actor.login // ""
+          ' <<<"$label_events_json" 2>/dev/null || true)
+          if [ -z "$label_actor" ] || ! [[ "$label_actor" =~ ^[A-Za-z0-9](-?[A-Za-z0-9])*$ ]]; then
+            echo "::error::Label '$trust_label' on trusted dedicated test PR #$PR_NUMBER has no valid latest labeled actor; refusing label presence alone."
+            exit 1
+          fi
+          label_perm_json=""
+          for attempt in 1 2 3; do
+            if label_perm_json=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$label_actor/permission" 2>/dev/null); then
+              break
+            fi
+            label_perm_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          label_perm=""
+          if [ -n "$label_perm_json" ]; then
+            label_perm=$(jq -r '.permission // ""' <<<"$label_perm_json" 2>/dev/null || true)
+          fi
+          case "$label_perm" in
+            admin|maintain) ;;
+            *)
+              echo "::error::Label '$trust_label' on trusted dedicated test PR #$PR_NUMBER was last applied by '$label_actor' (permission '${label_perm:-unknown}'), not a maintainer/admin. A maintainer/admin must remove and re-apply the label."
+              exit 1
+              ;;
+          esac
 
           # Resolve the real dispatcher identity from the public users/{actor}
           # endpoint (installation tokens cannot call GET /user). Never fall
