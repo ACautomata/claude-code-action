@@ -194,6 +194,82 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(assertStep.run).toContain("exit 1");
   });
 
+  test("review-smoke.yml job env matches claude-review.yml client classifier and model config with a single source", () => {
+    const review = parseWorkflow(".github/workflows/claude-review.yml");
+    const smoke = parseWorkflow(".github/workflows/review-smoke.yml");
+    const reviewText = readFileSync(
+      join(root, ".github/workflows/claude-review.yml"),
+      "utf8",
+    );
+    const smokeText = readFileSync(
+      join(root, ".github/workflows/review-smoke.yml"),
+      "utf8",
+    );
+    const reviewEnv = review.jobs.review.env as Record<string, unknown>;
+    const smokeEnv = smoke.jobs["review-smoke"].env as Record<string, unknown>;
+
+    const classifierKeys = [
+      "CLAUDE_CODE_AUTO_MODE_SERVER",
+      "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+      "CLAUDE_CODE_AUTO_MODE_MODEL",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "ANTHROPIC_DEFAULT_FABLE_MODEL",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+      "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_AUTH_TOKEN",
+      "API_TIMEOUT_MS",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    ];
+    for (const key of classifierKeys) {
+      expect(smokeEnv[key], `smoke job env ${key}`).toBe(reviewEnv[key]);
+    }
+    expect(String(smokeEnv.CLAUDE_CODE_AUTO_MODE_SERVER)).toBe("0");
+    expect(smokeEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("512000");
+    expect(smokeEnv.CLAUDE_CODE_AUTO_MODE_MODEL).toBe("glm-5.3-flash[1m]");
+    expect(smokeEnv.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe("glm-5.4[1m]");
+    for (const key of [
+      "CLAUDE_CODE_AUTO_MODE_MODEL",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "ANTHROPIC_DEFAULT_FABLE_MODEL",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ]) {
+      expect(String(smokeEnv[key])).not.toContain("vars.");
+    }
+
+    expect(reviewText).toContain("2027-02-16");
+    expect(smokeText).toContain("2027-02-16");
+    expect(smokeText).toContain(
+      "https://github.com/ACautomata/claude-code-action/issues/38",
+    );
+
+    // Single source: values live only in job env (inherited by composite run
+    // steps), never duplicated in step env, settings, or claude_args where empty
+    // overrides could clobber them.
+    const reviewStep = findStep(
+      smoke.jobs["review-smoke"].steps,
+      "Claude Code Review (root action.yml review:true)",
+    );
+    expect(reviewStep.with.settings).toBeUndefined();
+    for (const key of classifierKeys) {
+      expect(reviewStep.env?.[key]).toBeUndefined();
+      expect(String(reviewStep.with.claude_args)).not.toContain(key);
+    }
+
+    // Root action.yml's composite run step only shadows keys it lists in env;
+    // these four are not listed there, so job env reaches Claude unshadowed.
+    const actionYml = readFileSync(join(root, "action.yml"), "utf8");
+    for (const key of [
+      "ANTHROPIC_DEFAULT_FABLE_MODEL",
+      "CLAUDE_CODE_AUTO_MODE_MODEL",
+      "CLAUDE_CODE_AUTO_MODE_SERVER",
+      "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    ]) {
+      expect(actionYml).not.toContain(`${key}:`);
+    }
+  });
+
   test("CLAUDE.md points to the review contract and its three coupled files", () => {
     const claudeMd = readFileSync(join(root, "CLAUDE.md"), "utf8");
     for (const target of [

@@ -97,6 +97,16 @@ jobs:
       ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
       ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
       CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
+      # Client-side auto-mode classifier switch: the GLM gateway lacks server-side
+      # safeguard verdicts (auto mode would otherwise fail with auto_mode_unchecked),
+      # so route safety review to the client-side classifier configured in
+      # CLAUDE_CODE_AUTO_MODE_MODEL above. This compatibility switch expires
+      # officially after 2027-02-16; tracked in
+      # https://github.com/ACautomata/claude-code-action/issues/38. Long term,
+      # either the gateway must support server safeguard verdicts or this
+      # workflow must rely on minimal pre-approved rules (allowedTools /
+      # permissions.allow). `--permission-mode auto` below stays unchanged.
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
       API_TIMEOUT_MS: "3000000"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
