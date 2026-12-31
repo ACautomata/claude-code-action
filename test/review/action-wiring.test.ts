@@ -360,7 +360,7 @@ describe("review action wiring", () => {
     }
   });
 
-  test("composite env mapping delivers smoke synthetic issue_comment event to prepare/run and keeps caller defaults otherwise", () => {
+  test("job-level composite env delivers smoke synthetic issue_comment event to prepare/run and keeps caller defaults otherwise", () => {
     const workflow = YAML.parse(
       readFileSync(join(root, ".github/workflows/review-smoke.yml"), "utf8"),
     ) as Record<string, any>;
@@ -390,20 +390,20 @@ describe("review action wiring", () => {
     const prepare = stepByName("Prepare Claude review");
     const run = stepByName("Run Claude Code Action");
 
-    const smokeCallerEnv: Record<string, string> = {};
+    // Runner default event env, then job-level env (which enters the composite
+    // env context). Outer uses-step env must not carry event overrides.
+    const smokeCallerEnv: Record<string, string> = {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_EVENT_PATH: `${runnerTemp}/workflow-dispatch.json`,
+      RUNNER_TEMP: runnerTemp,
+    };
     for (const [key, value] of Object.entries(
       (smokeJob.env ?? {}) as Record<string, string>,
     )) {
-      smokeCallerEnv[key] = String(value);
-    }
-    smokeCallerEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
-    smokeCallerEnv.GITHUB_EVENT_PATH = `${runnerTemp}/workflow-dispatch.json`;
-    smokeCallerEnv.RUNNER_TEMP = runnerTemp;
-    for (const [key, value] of Object.entries(
-      smokeReviewStep.env as Record<string, string>,
-    )) {
       smokeCallerEnv[key] = resolveOuterExpr(String(value));
     }
+    expect(smokeReviewStep.env?.GITHUB_EVENT_NAME).toBeUndefined();
+    expect(smokeReviewStep.env?.GITHUB_EVENT_PATH).toBeUndefined();
 
     const preflightStep = smokeJob.steps.find((step: Record<string, any>) =>
       String(step.name).startsWith("Validate dispatch, secrets, and target PR"),

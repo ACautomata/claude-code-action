@@ -81,6 +81,11 @@ jobs:
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
       API_TIMEOUT_MS: "3000000"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      # Override the process event at job level so composite `${{ env.* }}` mappings
+      # pass this synthetic issue_comment to review-prepare and run.ts (outer
+      # uses-step env does not reach composite env expressions).
+      GITHUB_EVENT_NAME: issue_comment
+      GITHUB_EVENT_PATH: ${{ runner.temp }}/review-smoke-event.json
     steps:
       - name: Validate dispatch, secrets, and target PR; write event payload
         shell: bash
@@ -293,11 +298,6 @@ jobs:
         # non-zero and must not leave the job red when "Smoke PASSED" is logged.
         continue-on-error: true
         uses: ./
-        env:
-          # Override the process event for composite steps so review-prepare and
-          # run.ts see the synthetic issue_comment command above.
-          GITHUB_EVENT_NAME: issue_comment
-          GITHUB_EVENT_PATH: ${{ runner.temp }}/review-smoke-event.json
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}

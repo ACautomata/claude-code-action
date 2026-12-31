@@ -164,10 +164,14 @@ describe("manual PR review and review:true smoke workflows", () => {
     // Preflight restricts head/base full_name to GITHUB_REPOSITORY; allow_fork_prs
     // avoids fork-refused when this repo is itself a fork (repo-level fork=true).
     expect(String(reviewStep.with.allow_fork_prs)).toBe("true");
-    expect(reviewStep.env.GITHUB_EVENT_NAME).toBe("issue_comment");
-    expect(reviewStep.env.GITHUB_EVENT_PATH).toContain(
-      "review-smoke-event.json",
+    // Event override must live in job-level env: outer uses-step env does not
+    // reach composite `${{ env.* }}` expressions, whereas job env does.
+    expect(job.env.GITHUB_EVENT_NAME).toBe("issue_comment");
+    expect(job.env.GITHUB_EVENT_PATH).toBe(
+      "${{ runner.temp }}/review-smoke-event.json",
     );
+    expect(reviewStep.env?.GITHUB_EVENT_NAME).toBeUndefined();
+    expect(reviewStep.env?.GITHUB_EVENT_PATH).toBeUndefined();
     expect(reviewStep.with.claude_args).toContain("--permission-mode auto");
     expect(reviewStep.with.claude_args).toContain("--disallowedTools");
     expect(reviewStep.with.claude_args).toContain(
