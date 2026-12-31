@@ -668,6 +668,9 @@ export async function runPrepareReview(
   const eventName = deps.event.name;
   const payload = asRecord(deps.event.payload);
   const eventAction = deps.event.action ?? asStringOrUndefined(payload.action);
+  const logEventName = eventName.replace(/[\r\n]+/g, " ");
+  const logEventAction = (eventAction ?? "unset").replace(/[\r\n]+/g, " ");
+  log(`Review gate input: event=${logEventName} action=${logEventAction}`);
 
   let command: ReviewCommand | null = null;
   let issueIsPullRequest: boolean | undefined;
