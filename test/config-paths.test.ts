@@ -326,15 +326,25 @@ test("a path can't go back through a directory", () => {
 
 test("a name that differs in case is another file where the file system says so", () => {
   write("docs/guide.md", "base\n");
-  write("Docs/guide.md/readme", "base\n");
-  const isCaseSensitive = read("docs/guide.md") === "base\n";
+  const isCaseSensitive = !existsSync("DOCS/GUIDE.md");
+  if (isCaseSensitive) write("Docs/guide.md/readme", "base\n");
   startPr();
-  if (!isCaseSensitive) return;
-  write("Docs/guide.md/readme", "pr\n");
-  commit("pr");
 
-  expect(restore(named("docs/guide.md"))).toEqual([]);
-  expect(read("Docs/guide.md/readme")).toBe("pr\n");
+  if (isCaseSensitive) {
+    write("Docs/guide.md/readme", "pr\n");
+    commit("pr");
+
+    expect(restore(named("docs/guide.md"))).toEqual([]);
+    expect(read("Docs/guide.md/readme")).toBe("pr\n");
+  } else {
+    // The other spelling names the same file, so a change to it is replaced too.
+    write("Docs/guide.md", "pr\n");
+    commit("pr");
+
+    expect(restore(named("docs/guide.md"))).toEqual(["docs/guide.md"]);
+    expect(read("docs/guide.md")).toBe("base\n");
+    expect(read("Docs/guide.md")).toBe("base\n");
+  }
 });
 
 test("names with glob characters are literal in the rules", () => {

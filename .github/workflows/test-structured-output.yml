@@ -26,7 +26,7 @@ env:
   ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
   CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
   CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
-  API_TIMEOUT_MS: "3000000"
+  API_TIMEOUT_MS: "300000"
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 
 jobs:
@@ -35,6 +35,7 @@ jobs:
     # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -96,6 +97,7 @@ jobs:
     # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -149,6 +151,7 @@ jobs:
     # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -210,6 +213,7 @@ jobs:
     # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -252,6 +256,7 @@ jobs:
     # Skip on fork PRs since the ANTHROPIC_API_KEY secret is not exposed to them
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -296,6 +301,7 @@ jobs:
   test-summary:
     name: Summary
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs:
       - test-basic-types
       - test-complex-types

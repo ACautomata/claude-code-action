@@ -50,7 +50,7 @@ async function main(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     core.warning(`Review publishing failed unexpectedly: ${message}`);
-    exitCode = publishEnv.mode === "enforce" ? 1 : 0;
+    exitCode = 1;
     summary = `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${message.slice(0, 500)}`;
   }
 

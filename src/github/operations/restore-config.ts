@@ -254,7 +254,10 @@ export function reviewCopyPath(path: Buffer, content?: Buffer): Buffer {
 /** Gives the review copies in a directory that need another name that name. */
 function renamePackageJsonCopies(dir: Buffer): void {
   const pathOf = (name: Buffer) => Buffer.concat([dir, Buffer.from("/"), name]);
-  for (const name of readdirSync(dir, { encoding: "buffer" })) {
+  // With a buffer encoding, readdirSync can give a Uint8Array, whose toString is not text.
+  const names = () =>
+    readdirSync(dir, { encoding: "buffer" }).map((name) => Buffer.from(name));
+  for (const name of names()) {
     if (!isPackageJson(name)) continue;
     const path = pathOf(name);
     try {
@@ -265,7 +268,7 @@ function renamePackageJsonCopies(dir: Buffer): void {
       rmSync(path, { recursive: true, force: true });
     }
   }
-  for (const name of readdirSync(dir, { encoding: "buffer" })) {
+  for (const name of names()) {
     const path = pathOf(name);
     if (lstatSync(path).isDirectory()) renamePackageJsonCopies(path);
   }

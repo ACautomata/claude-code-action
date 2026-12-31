@@ -21,9 +21,8 @@ export interface DispositionInput {
 
 /**
  * The single source of truth for verdict and exit code. Observe mode never
- * fails on findings or runtime errors; enforce mode fails only while Important
- * findings remain open or on runtime errors. Fatal configuration errors fail
- * in both modes.
+ * fails on findings; enforce mode fails only while Important findings remain
+ * open. Runtime errors and fatal configuration errors fail in both modes.
  */
 export function computeDisposition(input: DispositionInput): Disposition {
   const base = {
@@ -42,7 +41,7 @@ export function computeDisposition(input: DispositionInput): Disposition {
     return {
       ...base,
       verdict: "error",
-      exitCode: input.mode === "enforce" ? 1 : 0,
+      exitCode: 1,
     };
   }
   if (input.stale || input.outcome === "skipped") {
