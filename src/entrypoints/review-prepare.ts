@@ -6,7 +6,10 @@ import { StateFileStore } from "../review/adapters/state-file";
 import { parsePrepareEnv, parsePublishEnv } from "../review/config";
 import { asRecord, asString, asStringOrUndefined } from "../review/json";
 import type { ReviewEventInput } from "../review/prepare-review";
-import { runPrepareReview } from "../review/prepare-review";
+import {
+  formatGateDecisionLine,
+  runPrepareReview,
+} from "../review/prepare-review";
 
 export async function readEvent(): Promise<ReviewEventInput> {
   const name = process.env.GITHUB_EVENT_NAME || "";
@@ -89,7 +92,7 @@ async function main(): Promise<void> {
     core.warning(
       `Review preparation failed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
     );
-    core.info("Review gate decision: shouldRun=false reason=error");
+    core.info(formatGateDecisionLine({ shouldRun: false, reason: "error" }));
     core.setOutput("should_run", "false");
     core.setOutput("prompt", "");
     core.setOutput("claude_args", "");
