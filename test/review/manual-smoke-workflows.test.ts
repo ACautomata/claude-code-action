@@ -81,6 +81,15 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(preflight.run).toContain("::error::");
     expect(preflight.run).toContain("exit 1");
 
+    const checkoutStep = findStep(job.steps, "Checkout repository");
+    expect(checkoutStep.uses).toBe(
+      "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
+    );
+    expect(checkoutStep.with).toMatchObject({
+      "fetch-depth": 1,
+      "persist-credentials": false,
+    });
+
     const claudeStep = findStep(job.steps, "PR Review with Progress Tracking");
     expect(claudeStep.uses).toBe("anthropics/claude-code-action@v1");
     expect(claudeStep.with.prompt).toContain(
