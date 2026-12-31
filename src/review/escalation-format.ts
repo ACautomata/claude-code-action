@@ -1,3 +1,4 @@
+import { redactSecrets } from "../github/utils/sanitizer";
 import { openImportantFindings, sortByLedgerLocation } from "./ledger";
 import type { EscalationSummary, Ledger } from "./types";
 
@@ -31,9 +32,11 @@ function escapeHtml(text: string): string {
 }
 
 function sanitizeText(text: string, maxLength = 200): string {
-  const cleaned = text
+  const cleaned = redactSecrets(text).replace(
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
+    "",
+  );
   const firstLine = cleaned.split("\n")[0] ?? "";
   const truncated =
     firstLine.length > maxLength
