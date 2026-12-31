@@ -45,6 +45,11 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(job.if).toContain(
       "github.event.pull_request.head.repo.full_name == github.repository",
     );
+    // Temporary GLM compatibility: client-side auto-mode classifier via
+    // CLAUDE_CODE_AUTO_MODE_MODEL while keeping explicit --permission-mode auto.
+    expect(String(job.env.CLAUDE_CODE_AUTO_MODE_SERVER)).toBe("0");
+    expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe("glm-5.3-flash[1m]");
+    expect(text).toContain("2027-02-16");
 
     const preflight = findStep(
       job.steps,
@@ -74,13 +79,25 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(claudeStep.with.claude_args).not.toContain(
       "--dangerously-skip-permissions",
     );
+    expect(claudeStep.with.claude_args).not.toContain("bypassPermissions");
+    expect(claudeStep.with.claude_args).not.toContain("acceptEdits");
   });
 
   test("review-smoke.yml is manual-only, hardened, and asserts real review output", () => {
+    const smokePath = join(root, ".github/workflows/review-smoke.yml");
+    const smokeText = readFileSync(smokePath, "utf8");
     const workflow = parseWorkflow(".github/workflows/review-smoke.yml");
     expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
     const inputs = workflow.on.workflow_dispatch.inputs;
     expect(inputs.pr_number.required).toBe(true);
+    expect(inputs.pr_number.description).toContain("trusted dedicated test PR");
+    expect(inputs.pr_number.description).toContain(
+      "head code runs with secrets",
+    );
+    expect(inputs.confirm_test_pr.description).toContain(
+      "trusted dedicated test PR",
+    );
+    expect(inputs.confirm_test_pr.description).toContain("ANTHROPIC_API_KEY");
     expect(inputs.confirm_test_pr).toMatchObject({
       required: true,
       type: "boolean",
@@ -116,6 +133,15 @@ describe("manual PR review and review:true smoke workflows", () => {
     ]) {
       expect(preflight.run).toContain(check);
     }
+    expect(preflight.run).toContain("trusted dedicated test PR");
+
+    const headerComment = smokeText.slice(
+      0,
+      smokeText.indexOf("name: Review Smoke"),
+    );
+    expect(headerComment).toContain("trusted");
+    expect(headerComment).toContain("refs/pull/");
+    expect(headerComment).toContain("ANTHROPIC_API_KEY");
 
     const reviewStep = findStep(
       job.steps,
@@ -172,6 +198,9 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(paragraph).not.toContain("swallows runtime errors");
     expect(paragraph).toContain("exit 1 in both modes");
     expect(paragraph).toContain("findings do not block in `observe`");
+    expect(paragraph).toContain("pull_request: opened");
+    expect(paragraph).toContain("Manual runs of both workflows");
+    expect(paragraph).not.toContain("both `workflow_dispatch` only");
     for (const line of paragraphLines) {
       expect(line.length).toBeLessThanOrEqual(100);
     }

@@ -2,8 +2,16 @@
 # (review-prepare -> Claude run -> review-publish -> verdict/exit-code contract).
 #
 # How to run (maintainers only; Actions -> Review Smoke -> Run workflow):
-#   1. Pick an open, non-draft, non-fork sandbox/test PR in this repository.
-#      Keep the target PR open while the run executes.
+#   1. Pick an open, non-draft, non-fork, trusted dedicated test/sandbox PR in this
+#      repository. Keep the target PR open while the run executes.
+#      Trust boundary: this workflow checks out the target PR head
+#      (`ref: refs/pull/<pr_number>/head`) and executes that head's code (`uses: ./`)
+#      in a job where `ANTHROPIC_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) and a
+#      write-scoped `GITHUB_TOKEN` (`pull-requests: write`, `issues: write`) are
+#      available. Any commit pushed to that PR's branch therefore runs with access
+#      to those secrets. Never point it at an untrusted PR, or a PR whose branch
+#      external/untrusted contributors can push to — use only a trusted dedicated
+#      test/sandbox PR maintained solely by trusted collaborators.
 #   2. Enter `pr_number` and check `confirm_test_pr`. Optionally switch
 #      `review_mode` to `enforce` to also verify enforce exit-code behavior.
 #   3. Requires repository secret `ANTHROPIC_API_KEY` and variable
@@ -23,11 +31,11 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "PR number in this repository (open, non-draft, non-fork test/sandbox PR) to review"
+        description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, non-fork); its head code runs with secrets"
         required: true
         type: string
       confirm_test_pr:
-        description: "Confirm PR #pr_number is a test/sandbox PR allowed to receive sticky summary, inline review comments, and labels"
+        description: "Confirm PR #pr_number is a trusted dedicated test PR allowed to execute its head code with ANTHROPIC_API_KEY and receive sticky summary, inline review comments, and labels"
         required: true
         type: boolean
         default: false
@@ -82,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$CONFIRM_TEST_PR" != "true" ]; then
-            echo "::error::Review smoke requires confirm_test_pr=true. It posts review comments on the target PR."
+            echo "::error::Review smoke requires confirm_test_pr=true. It runs the target PR head code with secrets and posts review comments; select only a trusted dedicated test PR."
             exit 1
           fi
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
@@ -265,7 +273,7 @@ jobs:
                 html_url: $commentHtmlUrl
               }
             }' > "$RUNNER_TEMP/review-smoke-event.json"
-          echo "Preflight OK: prepared @claude review event for non-fork PR #$PR_NUMBER and recorded pre-run sticky baseline."
+          echo "Preflight OK: prepared @claude review event for non-fork PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
 
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

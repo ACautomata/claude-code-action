@@ -30,9 +30,10 @@ Single entrypoint: `src/entrypoints/run.ts` orchestrates everything — prepare 
 **Automated PR review (`review: true`)**: Exit-code and verdict contract: `docs/code-review.md`.
 Wiring lives in `action.yml`, verdict rules in `src/review/verdict.ts`, and sticky/inline publishing
 in `src/review/publish-review.ts`. Errors exit 1 in both modes; findings do not block in `observe`.
-Manual checks: `PR Review` (`claude-review.yml`, tag-style `/review-pr`) and `Review Smoke`
-(`review-smoke.yml`, root `action.yml` `review: true`), both `workflow_dispatch` only with an
-explicit non-fork test PR and `confirm_test_pr`.
+`PR Review` (`claude-review.yml`, tag-style `/review-pr`) also runs automatically on non-fork
+`pull_request: opened`; `Review Smoke` (`review-smoke.yml`, root `action.yml` `review: true`) is
+dispatch-only. Manual runs of both workflows go through `workflow_dispatch` and require an
+explicit non-fork test PR `pr_number` and `confirm_test_pr: true`.
 
 ## Things That Will Bite You
 
