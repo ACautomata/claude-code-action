@@ -360,6 +360,10 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github_token || github.token }}
+        # Pass the event seen by the caller's composite step env (e.g. synthetic
+        # smoke events), defaulting to the job's GITHUB_EVENT_* for normal runs.
+        GITHUB_EVENT_NAME: ${{ env.GITHUB_EVENT_NAME }}
+        GITHUB_EVENT_PATH: ${{ env.GITHUB_EVENT_PATH }}
         REVIEW_MODE: ${{ inputs.review_mode }}
         REVIEW_MAX_ROUNDS: ${{ inputs.review_max_rounds }}
         REVIEW_MAX_NITS: ${{ inputs.review_max_nits }}
@@ -439,6 +443,8 @@ runs:
         CLAUDE_CODE_SCRIPT_CAPS: ${{ env.CLAUDE_CODE_SCRIPT_CAPS || '' }}
         INCLUDE_COMMENTS_BY_ACTOR: ${{ inputs.include_comments_by_actor }}
         EXCLUDE_COMMENTS_BY_ACTOR: ${{ inputs.exclude_comments_by_actor }}
+        GITHUB_EVENT_NAME: ${{ env.GITHUB_EVENT_NAME }}
+        GITHUB_EVENT_PATH: ${{ env.GITHUB_EVENT_PATH }}
         GITHUB_RUN_ID: ${{ github.run_id }}
         USE_STICKY_COMMENT: ${{ inputs.review == 'true' && 'false' || inputs.use_sticky_comment }}
         CLASSIFY_INLINE_COMMENTS: ${{ inputs.review == 'true' && 'false' || inputs.classify_inline_comments }}

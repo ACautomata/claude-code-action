@@ -351,6 +351,95 @@ describe("review action wiring", () => {
     expect(evalFallback(expr, {})).toBe("");
   });
 
+  test("explicitly maps GITHUB_EVENT_NAME and GITHUB_EVENT_PATH into prepare and run steps", () => {
+    const prepare = stepByName("Prepare Claude review");
+    const run = stepByName("Run Claude Code Action");
+    for (const step of [prepare, run]) {
+      expect(step.env.GITHUB_EVENT_NAME).toBe("${{ env.GITHUB_EVENT_NAME }}");
+      expect(step.env.GITHUB_EVENT_PATH).toBe("${{ env.GITHUB_EVENT_PATH }}");
+    }
+  });
+
+  test("composite env mapping delivers smoke synthetic issue_comment event to prepare/run and keeps caller defaults otherwise", () => {
+    const workflow = YAML.parse(
+      readFileSync(join(root, ".github/workflows/review-smoke.yml"), "utf8"),
+    ) as Record<string, any>;
+    const smokeJob = workflow.jobs["review-smoke"];
+    const smokeReviewStep = smokeJob.steps.find(
+      (step: Record<string, any>) => step.uses === "./",
+    )!;
+    expect(smokeReviewStep).toBeDefined();
+
+    const runnerTemp = "/runner/temp";
+    const resolveOuterExpr = (value: string): string =>
+      value.replace("${{ runner.temp }}", runnerTemp);
+
+    // Composite embedded steps evaluate `${{ env.X }}` against the outer
+    // step's merged environment (job/workflow env plus outer step env overrides).
+    const resolveCompositeEnv = (
+      innerEnvExpr: string,
+      callerEnv: Record<string, string>,
+    ): string => {
+      const match = String(innerEnvExpr ?? "").match(
+        /^\$\{\{ env\.([A-Z_]+) \}\}$/,
+      );
+      if (!match) throw new Error(`unexpected env expression ${innerEnvExpr}`);
+      return callerEnv[match[1]!] ?? "";
+    };
+
+    const prepare = stepByName("Prepare Claude review");
+    const run = stepByName("Run Claude Code Action");
+
+    const smokeCallerEnv: Record<string, string> = {};
+    for (const [key, value] of Object.entries(
+      (smokeJob.env ?? {}) as Record<string, string>,
+    )) {
+      smokeCallerEnv[key] = String(value);
+    }
+    smokeCallerEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+    smokeCallerEnv.GITHUB_EVENT_PATH = `${runnerTemp}/workflow-dispatch.json`;
+    smokeCallerEnv.RUNNER_TEMP = runnerTemp;
+    for (const [key, value] of Object.entries(
+      smokeReviewStep.env as Record<string, string>,
+    )) {
+      smokeCallerEnv[key] = resolveOuterExpr(String(value));
+    }
+
+    const preflightStep = smokeJob.steps.find((step: Record<string, any>) =>
+      String(step.name).startsWith("Validate dispatch, secrets, and target PR"),
+    )!;
+    // Producer and consumer point at the exact same synthetic event file.
+    expect(preflightStep.run).toContain("$RUNNER_TEMP/review-smoke-event.json");
+    expect(smokeCallerEnv.GITHUB_EVENT_PATH).toBe(
+      `${runnerTemp}/review-smoke-event.json`,
+    );
+    expect(smokeCallerEnv.GITHUB_EVENT_NAME).toBe("issue_comment");
+
+    for (const step of [prepare, run]) {
+      expect(
+        resolveCompositeEnv(step.env.GITHUB_EVENT_NAME, smokeCallerEnv),
+      ).toBe("issue_comment");
+      expect(
+        resolveCompositeEnv(step.env.GITHUB_EVENT_PATH, smokeCallerEnv),
+      ).toBe(`${runnerTemp}/review-smoke-event.json`);
+    }
+
+    // Ordinary callers that only set GITHUB_EVENT_* via default/job env keep
+    // their event rather than a hard-coded event name.
+    const defaultCallerEnv = {
+      GITHUB_EVENT_NAME: "pull_request_target",
+      GITHUB_EVENT_PATH: `${runnerTemp}/default-event.json`,
+    };
+    for (const step of [prepare, run]) {
+      expect(
+        resolveCompositeEnv(step.env.GITHUB_EVENT_NAME, defaultCallerEnv),
+      ).toBe("pull_request_target");
+      expect(
+        resolveCompositeEnv(step.env.GITHUB_EVENT_PATH, defaultCallerEnv),
+      ).toBe(`${runnerTemp}/default-event.json`);
+    }
+  });
+
   test("no step puts GitHub expressions inside a run script", () => {
     for (const step of steps) {
       if (typeof step.run === "string") {
