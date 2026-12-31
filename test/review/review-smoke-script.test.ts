@@ -83,6 +83,10 @@ case "$endpoint" in
     cat "$GH_FIXTURE_DIR/pr.json"
     ;;
   users/*)
+    if [ -f "$GH_FIXTURE_DIR/fail-users" ]; then
+      echo '{"message":"mock users API failure"}' >&2
+      exit 1
+    fi
     name="\${endpoint#users/}"
     if [ -f "$GH_FIXTURE_DIR/users-$name.json" ]; then
       cat "$GH_FIXTURE_DIR/users-$name.json"
@@ -103,6 +107,10 @@ case "$endpoint" in
     fi
     ;;
   "repos/$GITHUB_REPOSITORY/collaborators/"*"/permission")
+    if [ -f "$GH_FIXTURE_DIR/fail-permission" ]; then
+      echo '{"message":"mock permission API failure"}' >&2
+      exit 1
+    fi
     perm_user="\${endpoint#repos/$GITHUB_REPOSITORY/collaborators/}"
     perm_user="\${perm_user%/permission}"
     if [ -f "$GH_FIXTURE_DIR/user-permission-$perm_user.json" ]; then
@@ -114,6 +122,10 @@ case "$endpoint" in
     fi
     ;;
   "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/events"*)
+    if [ -f "$GH_FIXTURE_DIR/fail-events" ]; then
+      echo '{"message":"mock events API failure"}' >&2
+      exit 1
+    fi
     events="[]"
     if [ -f "$GH_FIXTURE_DIR/issue-events.json" ]; then
       events="$(cat "$GH_FIXTURE_DIR/issue-events.json")"
@@ -196,6 +208,13 @@ function createSmokeEnv(options?: {
   const ghPath = join(binDir, "gh");
   writeFileSync(ghPath, MOCK_GH_SCRIPT);
   chmodSync(ghPath, 0o755);
+  // Stub sleep so 3-attempt retry loops record backoffs without real 5s waits.
+  const sleepPath = join(binDir, "sleep");
+  writeFileSync(
+    sleepPath,
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "$GH_FIXTURE_DIR/sleep-calls.log"\n`,
+  );
+  chmodSync(sleepPath, 0o755);
 
   const actor = options?.actor ?? {
     login: "octocat",
@@ -863,6 +882,161 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
       ).toBe(false);
       expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
     });
+  });
+});
+
+describe("review-smoke.yml preflight maintainer gate fail-closed", () => {
+  function expectFailClosedNoOutputs(envInfo: SmokeEnv): string {
+    const result = runPreflight(envInfo);
+    const combined = result.stdout + result.stderr;
+    expect(result.exitCode, `expected fail-closed exit 1:\n${combined}`).toBe(
+      1,
+    );
+    expect(combined).toContain("::error::");
+    expect(combined).not.toContain("Preflight OK");
+    expect(combined).not.toContain(GH_TOKEN_PLACEHOLDER);
+    expect(combined).not.toContain("anthropic-key-must-not-leak-123");
+    expect(
+      existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+    ).toBe(false);
+    expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+    return combined;
+  }
+
+  function countGhCalls(
+    fixtures: string,
+    predicate: (line: string) => boolean,
+  ): number {
+    const log = join(fixtures, "gh-calls.log");
+    if (!existsSync(log)) return 0;
+    return readFileSync(log, "utf8")
+      .split("\n")
+      .filter((line) => line !== "" && predicate(line)).length;
+  }
+
+  function readSleepCount(fixtures: string): number {
+    const log = join(fixtures, "sleep-calls.log");
+    if (!existsSync(log)) return 0;
+    return readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+  }
+
+  test("permission lookup failing all 3 attempts fails closed with 2 sleeps and no outputs (never defaults to admin)", () => {
+    const envInfo = createSmokeEnv({
+      actor: { login: "write-user", id: 99, type: "User" },
+      labelActorPermission: "write",
+    });
+    writeFileSync(join(envInfo.fixtures, "fail-permission"), "1");
+    const combined = expectFailClosedNoOutputs(envInfo);
+    expect(combined).toContain(TRUST_LABEL);
+    expect(
+      countGhCalls(envInfo.fixtures, (l) => l.includes("/permission")),
+    ).toBe(3);
+    expect(readSleepCount(envInfo.fixtures)).toBe(2);
+  });
+
+  test("permission API returning JSON without permission or non-maintainer roles fails closed", () => {
+    const missingField = createSmokeEnv();
+    writeFileSync(
+      join(missingField.fixtures, `user-permission-${TRUST_LABEL_ACTOR}.json`),
+      JSON.stringify({ message: "Not Found" }),
+    );
+    expectFailClosedNoOutputs(missingField);
+    expect(readSleepCount(missingField.fixtures)).toBe(0);
+
+    for (const permission of ["triage", "read", "none"]) {
+      const envInfo = createSmokeEnv({ labelActorPermission: permission });
+      const combined = expectFailClosedNoOutputs(envInfo);
+      expect(combined).toContain(permission);
+    }
+  });
+
+  test("events API failing all 3 attempts fails closed before permission lookup or any output writes", () => {
+    const envInfo = createSmokeEnv();
+    writeFileSync(join(envInfo.fixtures, "fail-events"), "1");
+    expectFailClosedNoOutputs(envInfo);
+    expect(
+      countGhCalls(envInfo.fixtures, (l) =>
+        l.includes(`/issues/${PR_NUMBER}/events`),
+      ),
+    ).toBe(3);
+    expect(
+      countGhCalls(envInfo.fixtures, (l) => l.includes("/permission")),
+    ).toBe(0);
+    expect(readSleepCount(envInfo.fixtures)).toBe(2);
+  });
+
+  test("users API failing all 3 attempts fails closed before label gate or any output writes", () => {
+    const envInfo = createSmokeEnv();
+    writeFileSync(join(envInfo.fixtures, "fail-users"), "1");
+    const combined = expectFailClosedNoOutputs(envInfo);
+    expect(combined).toContain(
+      `Could not load user ${envInfo.baseEnv.GITHUB_ACTOR}`,
+    );
+    expect(countGhCalls(envInfo.fixtures, (l) => l.startsWith("users/"))).toBe(
+      3,
+    );
+    expect(readSleepCount(envInfo.fixtures)).toBe(2);
+  });
+
+  test("fails closed when label is present on PR but issue events contain no labeled event for it", () => {
+    const envInfo = createSmokeEnv({ labelEvents: [] });
+    const combined = expectFailClosedNoOutputs(envInfo);
+    expect(combined).toContain("labeled actor");
+    expect(
+      countGhCalls(envInfo.fixtures, (l) => l.includes("/permission")),
+    ).toBe(0);
+  });
+
+  test.each([
+    ["missing actor field", {}],
+    ["empty actor login", { login: "" }],
+    ["null actor", null],
+  ])(
+    "fails closed when latest labeled event has invalid actor (%s)",
+    (_label, actor) => {
+      const envInfo = createSmokeEnv({
+        labelEvents: [
+          { event: "labeled", label: { name: TRUST_LABEL }, actor },
+        ],
+      });
+      expectFailClosedNoOutputs(envInfo);
+      expect(
+        countGhCalls(envInfo.fixtures, (l) => l.includes("/permission")),
+      ).toBe(0);
+    },
+  );
+
+  test.each([
+    "evil user",
+    "foo/bar",
+    "$(id)",
+    'a";id;"',
+    "-leadinghyphen",
+    "bad`id`",
+  ])(
+    "rejects unsafe latest labeled actor login %p before interpolating it into any URL",
+    (login) => {
+      const envInfo = createSmokeEnv({
+        labelEvents: [
+          { event: "labeled", label: { name: TRUST_LABEL }, actor: { login } },
+        ],
+      });
+      expectFailClosedNoOutputs(envInfo);
+      expect(
+        countGhCalls(envInfo.fixtures, (l) => l.includes("/permission")),
+      ).toBe(0);
+    },
+  );
+
+  test("still accepts admin/maintain label actors alongside the fail-closed cases (control)", () => {
+    for (const permission of ["admin", "maintain"]) {
+      const envInfo = createSmokeEnv({ labelActorPermission: permission });
+      const result = runPreflight(envInfo);
+      expect(result.exitCode).toBe(0);
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+      ).toBe(true);
+    }
   });
 });
 
