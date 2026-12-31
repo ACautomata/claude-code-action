@@ -153,6 +153,19 @@ describe("automated code review docs contract", () => {
     expect(description).toContain("preserved");
   });
 
+  test("documents runtime error exit 1 in both modes and gate decision logs", () => {
+    const errorRow = docsRow("error", docs);
+    expect(errorRow).toBeDefined();
+    const cells = errorRow!.split("|").map((cell) => cell.trim());
+    expect(cells[3]).toBe("`1`");
+    expect(cells[4]).toBe("`1`");
+    expect(docs).not.toContain("exit `0` in `observe`, `1` in `enforce`");
+    expect(docs).not.toContain(
+      "only a fatal configuration error fails in `observe`",
+    );
+    expect(docs).toContain("Review gate decision:");
+  });
+
   test("documents metrics, identity, manual thread resolution and skip rules", () => {
     for (const required of [
       "fixed_total",

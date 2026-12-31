@@ -516,7 +516,7 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
     return resultForDisposition(ledger, disposition, summary);
   }
 
-  if (publishEnv.runConclusion === "failure") {
+  if (publishEnv.runConclusion !== "success") {
     const ledger = state.ledgerBefore;
     const disposition = computeDispositionForLedger(ledger, mode, {
       outcome: "error",
@@ -525,7 +525,7 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
       ledger,
       disposition,
       formatErrorSummary(
-        "The Claude review run finished with conclusion failure.",
+        `The Claude review run did not succeed (conclusion: ${publishEnv.runConclusion || "missing"}).`,
       ),
     );
   }

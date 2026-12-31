@@ -1,3 +1,4 @@
+import { $ } from "bun";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "child_process";
 import {
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { delimiter, join } from "path";
 import { checkAndCommitOrDeleteBranch } from "../src/github/operations/branch-cleanup";
 import { recordLfsConfig } from "../src/github/operations/lfs-config";
 
@@ -25,7 +26,11 @@ let originalPath: string | undefined;
 let spies: any[];
 
 const git = (...args: string[]) =>
-  execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).trim();
+  execFileSync("git", args, {
+    encoding: "utf8",
+    stdio: "pipe",
+    env: { ...process.env },
+  }).trim();
 
 beforeEach(() => {
   originalCwd = process.cwd();
@@ -37,7 +42,9 @@ beforeEach(() => {
     `#!/bin/sh\ncase "$1" in\nls-files) echo a.bin ;;\npush) echo "$@" >> '${dir}/uploads' ;;\nesac\n`,
     { mode: 0o755 },
   );
-  process.env.PATH = `${join(dir, "bin")}:${originalPath}`;
+  process.env.PATH = originalPath
+    ? `${join(dir, "bin")}${delimiter}${originalPath}`
+    : join(dir, "bin");
   execFileSync("git", ["init", "-q", "--bare", join(dir, "origin.git")]);
   execFileSync("git", ["init", "-q", "-b", BRANCH, join(dir, "repo")]);
   process.chdir(join(dir, "repo"));
@@ -51,7 +58,8 @@ beforeEach(() => {
 
 afterEach(() => {
   process.chdir(originalCwd);
-  process.env.PATH = originalPath;
+  if (originalPath === undefined) delete process.env.PATH;
+  else process.env.PATH = originalPath;
   spies.forEach((spy) => spy.mockRestore());
   rmSync(dir, { recursive: true, force: true });
 });
@@ -184,4 +192,34 @@ test("records nothing of a file that .lfsconfig links to", async () => {
   symlinkSync(outside, ".lfsconfig");
   expect(recordLfsConfig()).toBe("other");
   expect(await cleanUp({})).toEqual(STOPPED);
+});
+
+test("uses the current process environment for git after process.env is replaced", async () => {
+  // Another test may run `$` and then reassign `process.env` (e.g. to swap in a fake
+  // environment and restore a copy). Cleanup's git commands must still see the
+  // environment as it stands now, including the directory holding `git-lfs`.
+  const previousEnvObject = process.env;
+  const previousPath = previousEnvObject.PATH;
+  previousEnvObject.PATH = originalPath ?? "";
+  await $`git --version`.quiet();
+
+  const lateBin = join(dir, "late-bin");
+  mkdirSync(lateBin);
+  writeFileSync(
+    join(lateBin, "git-lfs"),
+    `#!/bin/sh\ncase "$1" in\nls-files) echo a.bin ;;\npush) echo "$@" >> '${dir}/uploads' ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+
+  try {
+    process.env = {
+      ...previousEnvObject,
+      PATH: originalPath ? `${lateBin}${delimiter}${originalPath}` : lateBin,
+    };
+    expect(await cleanUp({ before: TRUSTED })).toEqual(DONE);
+  } finally {
+    process.env = previousEnvObject;
+    if (previousPath === undefined) delete previousEnvObject.PATH;
+    else previousEnvObject.PATH = previousPath;
+  }
 });

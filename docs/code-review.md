@@ -57,7 +57,8 @@ Round Cap, Base Rules, Subscription Label and so on) is defined in
    `@claude review stop` comments.
 
 The default `review_mode` is `observe`, so findings never fail the job until you
-switch to `enforce`.
+switch to `enforce`. Runtime errors and invalid `review_*` configuration fail
+the job in both modes.
 
 ### Required workflow permissions
 
@@ -91,16 +92,16 @@ In addition to the existing inputs, review mode adds eight inputs. All are
 strings in `action.yml`; invalid values are a fatal configuration error, as
 described in [Configuration errors](#configuration-errors).
 
-| Input                       | Description                                                                                                                                                                                                                                           | Default              |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `review`                    | Enable automated convergent pull request review (set to `"true"`). When it is not `"true"`, all existing behavior is unchanged and the review outputs are empty.                                                                                      | `false`              |
-| `review_mode`               | Review gating mode: `observe` (advisory; findings never fail the job) or `enforce` (exit non-zero while `Important` findings remain open). Case-insensitive; any other value is a fatal configuration error.                                          | `observe`            |
-| `review_max_rounds`         | Maximum automatic review rounds before escalating and unsubscribing (positive integer greater than or equal to `1`).                                                                                                                                  | `3`                  |
-| `review_max_nits`           | Maximum Nits shown in the summary per review (non-negative integer). `0` hides Nits from the summary. Default Nit cap: on an unprotected branch a `REVIEW.md` cap can only make it stricter, while on a protected branch the `REVIEW.md` cap applies. | `5`                  |
-| `review_post_inline`        | Post `Important` findings as inline review comments when true; set to `"false"` to list everything in the summary only and create no review threads.                                                                                                  | `true`               |
-| `review_subscription_label` | PR label marking a pull request as subscribed to automatic incremental review on push. An empty value falls back to the default.                                                                                                                      | `claude-review:auto` |
-| `review_max_turns`          | Maximum turns for one review run, passed to Claude as `--max-turns` (positive integer greater than or equal to `1`).                                                                                                                                  | `30`                 |
-| `review_max_budget_usd`     | Optional per-run cost ceiling in USD, passed as `--max-budget-usd` only when non-empty. Must be a positive finite number when set.                                                                                                                    | `""`                 |
+| Input                       | Description                                                                                                                                                                                                                                                           | Default              |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `review`                    | Enable automated convergent pull request review (set to `"true"`). When it is not `"true"`, all existing behavior is unchanged and the review outputs are empty.                                                                                                      | `false`              |
+| `review_mode`               | Review gating mode: `observe` (advisory; findings never fail the job, though runtime errors and configuration errors still do) or `enforce` (exit non-zero while `Important` findings remain open). Case-insensitive; any other value is a fatal configuration error. | `observe`            |
+| `review_max_rounds`         | Maximum automatic review rounds before escalating and unsubscribing (positive integer greater than or equal to `1`).                                                                                                                                                  | `3`                  |
+| `review_max_nits`           | Maximum Nits shown in the summary per review (non-negative integer). `0` hides Nits from the summary. Default Nit cap: on an unprotected branch a `REVIEW.md` cap can only make it stricter, while on a protected branch the `REVIEW.md` cap applies.                 | `5`                  |
+| `review_post_inline`        | Post `Important` findings as inline review comments when true; set to `"false"` to list everything in the summary only and create no review threads.                                                                                                                  | `true`               |
+| `review_subscription_label` | PR label marking a pull request as subscribed to automatic incremental review on push. An empty value falls back to the default.                                                                                                                                      | `claude-review:auto` |
+| `review_max_turns`          | Maximum turns for one review run, passed to Claude as `--max-turns` (positive integer greater than or equal to `1`).                                                                                                                                                  | `30`                 |
+| `review_max_budget_usd`     | Optional per-run cost ceiling in USD, passed as `--max-budget-usd` only when non-empty. Must be a positive finite number when set.                                                                                                                                    | `""`                 |
 
 ### Shared and reused inputs
 
@@ -239,8 +240,8 @@ Behavior on skip and error:
   concurrently) is reported as `skipped` with zero GitHub writes and preserves
   the previous ledger.
 - A **runtime error** (missing state, run failure, empty/invalid
-  `structured_output`, or a failed head check) is `error` with zero GitHub
-  writes. When prepare had already loaded a ledger, the existing ledger is
+  `structured_output`, or a failed head check) is `error` with exit `1` in both
+  modes and zero GitHub writes. When prepare had already loaded a ledger, the existing ledger is
   preserved in `review_ledger`; a missing state or a prepare failure before the
   ledger is loaded reports an empty ledger.
 - A **fatal configuration error** reports `error` in both modes, exits `1`,
@@ -275,30 +276,33 @@ is the reliable state output on every review-mode path.
 
 ## Verdicts and exit codes
 
-`review_mode` controls whether findings fail the job. `observe` is advisory:
-findings are reported, but the action exits `0`. `enforce` fails only when
-open `Important` findings remain, when an escalation still has open `Important`
-findings, or when the run ends in `error` (no valid conclusion). `Nit` and
-`Pre-existing` findings never fail the action. Fatal configuration errors fail
-in both modes.
+`review_mode` controls whether findings fail the job. `observe` is advisory for
+findings: `pass`, `fail`, `skipped`, and `escalated` verdicts exit `0` in
+`observe`. `enforce` fails when open `Important` findings remain on a `fail` or
+`escalated` verdict. Both modes exit `1` when the run ends in `error` (no valid
+conclusion: run failure or missing/non-success `conclusion`, missing/invalid
+`structured_output`, missing state, or a failed head check) and on fatal
+configuration errors. `Nit` and `Pre-existing` findings never fail the action.
 
-| Verdict     | Meaning                                                                                                             | `observe` exit | `enforce` exit                                    | GitHub writes on skip/error                                                                  |
-| ----------- | ------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `pass`      | Review completed with zero open `Important` findings (converged).                                                   | `0`            | `0`                                               | n/a (review ran)                                                                             |
-| `fail`      | Review completed and open `Important` findings remain.                                                              | `0`            | `1`                                               | n/a (review ran)                                                                             |
-| `skipped`   | Job-internal skip (draft, unchanged, unsubscribed, already converged/escalated, permission, etc.) or stale publish. | `0`            | `0`                                               | none, except command side effects documented below                                           |
-| `escalated` | Round cap reached with open `Important`, or an A→B→A oscillation was detected.                                      | `0`            | `1` only when open `Important` > 0, otherwise `0` | none on the skip path; the escalation round itself removes the label and updates the summary |
-| `error`     | No valid conclusion: missing/invalid structured output, run failure, missing state, or a failed head check.         | `0`            | `1`                                               | none                                                                                         |
-| `error`     | Fatal configuration error (`review_*` inputs invalid).                                                              | `1`            | `1`                                               | none; existing sticky untouched                                                              |
+| Verdict     | Meaning                                                                                                                                           | `observe` exit | `enforce` exit                                    | GitHub writes on skip/error                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `pass`      | Review completed with zero open `Important` findings (converged).                                                                                 | `0`            | `0`                                               | n/a (review ran)                                                                             |
+| `fail`      | Review completed and open `Important` findings remain.                                                                                            | `0`            | `1`                                               | n/a (review ran)                                                                             |
+| `skipped`   | Job-internal skip (draft, unchanged, unsubscribed, already converged/escalated, permission, etc.) or stale publish.                               | `0`            | `0`                                               | none, except command side effects documented below                                           |
+| `escalated` | Round cap reached with open `Important`, or an A→B→A oscillation was detected.                                                                    | `0`            | `1` only when open `Important` > 0, otherwise `0` | none on the skip path; the escalation round itself removes the label and updates the summary |
+| `error`     | No valid conclusion: run failure or missing/non-success run conclusion, missing/invalid structured output, missing state, or a failed head check. | `1`            | `1`                                               | none                                                                                         |
+| `error`     | Fatal configuration error (`review_*` inputs invalid).                                                                                            | `1`            | `1`                                               | none; existing sticky untouched                                                              |
 
 Details:
 
 - A `pass` verdict sets the ledger status to `converged`. A `fail` verdict keeps
   status `active` (or `escalated` when the round cap was reached).
 - A `Nit`-only or `Pre-existing`-only review is `pass` in both modes.
-- An `error` means "no conclusion", never "zero findings": a missing
-  `structured_output`, malformed JSON, schema mismatch, or failed run is never
-  treated as a clean review.
+- An `error` means "no conclusion", never "zero findings": a non-`success`
+  run conclusion (including an empty conclusion when the run step threw or was
+  skipped unexpectedly), a missing `structured_output`, malformed JSON, schema
+  mismatch, or failed run is never treated as a clean review, and exits `1` in
+  both modes.
 - On a skipped push, the job still succeeds and the required check passes.
   A push skipped because the ledger is already `escalated` reports
   `skipped`/exit `0`; the escalation verdict is emitted by the round that
@@ -766,7 +770,7 @@ To review a PR from a fork or from an author without write access:
 For fork/untrusted/bot PR authors, `REVIEW.md` is always read from the default
 branch, never the PR base branch, and relaxations still require the branch to
 be protected. If the run-step gate refuses a non-write actor, no review is
-produced: publish reports `error` (exit `0` in `observe`, `1` in `enforce`)
+produced: publish reports `error` (exit `1` in both `observe` and `enforce`)
 with zero writes rather than treating it as a pass.
 
 `@claude review stop` can be issued on draft and fork PRs by an authorized
@@ -807,7 +811,8 @@ job-level `if:` (or `paths:` workflow filter) to skip those cases: a skipped
 job may stay pending or fail to report success as a required check. Keep the
 workflow triggered on `pull_request` with `[opened, ready_for_review,
 reopened, synchronize]`, and let the action skip internally. A fatal configuration error
-fails in both modes and will fail a required check even in `observe`.
+or runtime error fails in both modes and will fail a required check even in
+`observe`.
 
 ### Concurrency
 
@@ -836,8 +841,14 @@ publish performs no writes and reports `skipped`.
 ## Troubleshooting
 
 - **Job passes on a draft / unchanged push / fork PR**: expected. The skip
-  happens inside the job with `review_verdict: skipped`; check the step summary
-  for the reason.
+  happens inside the job with `review_verdict: skipped`; check the
+  `Prepare Claude review` step log for the
+  `Review gate decision: shouldRun=false reason=...` line (for example
+  `reason=unsubscribed` or `reason=draft`) or the step summary for the reason.
+- **Claude review fails with `verdict: error`**: open the `Run Claude Code Action`
+  step log — failed runs report `Claude execution failed: ...` with the real
+  SDK `errors` / `result` error text (secrets redacted), rather than only a
+  missing `structured_output` message.
 - **No inline comments even though findings exist**: check
   `review_post_inline` (set to `false`?), whether the findings are `Nit` or
   `Pre-existing` (summary only), whether this was a later round with findings
@@ -852,10 +863,11 @@ publish performs no writes and reports `skipped`.
   A→B→A oscillation was detected, or `@claude review always` was used on an
   escalated ledger (it does not reset the budget). Use `@claude review` to
   reset and run a fresh round 1.
-- **The job failed in `observe` mode**: only a fatal configuration error fails
-  in `observe`. Check the `review_*` input values against
-  [Configuration errors](#configuration-errors); the step summary names the
-  invalid field.
+- **The job failed in `observe` mode**: findings never fail in `observe`, but
+  runtime errors (`review_verdict: error`) and fatal configuration errors do.
+  Check the `Run Claude Code Action` log for `Claude execution failed:` and the
+  publish step summary for the `error` message, or check the `review_*` input
+  values against [Configuration errors](#configuration-errors).
 - **Repeated runs are expensive**: set `review_max_budget_usd` and/or
   `review_max_turns`, and note that `synchronize` reviews run only when the
   subscription label is present; a one-off `@claude review` does not subscribe

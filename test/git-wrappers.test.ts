@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -379,6 +380,9 @@ describe("git wrappers", () => {
         `[core]\n\tattributesFile = ${join(fakeHome, "attributes")}\n[filter "x"]\n\tclean = ${program}\n`,
       );
       writeFileSync(join(repo, "a.txt"), "a");
+      // An older mtime keeps a.txt out of git's racily-clean window once staged.
+      const past = new Date(Date.now() - 60_000);
+      utimesSync(join(repo, "a.txt"), past, past);
       const gitDir = join(repo, ".git");
       const scripts = copyScripts({
         ".git-repo": `${gitDir}\n${repo}\n${testHome}\n`,
@@ -392,7 +396,10 @@ describe("git wrappers", () => {
       expect(run(scripts).status).toBe(0);
       expect(existsSync(marker)).toBe(false);
       // Without the recorded home, that config is read, so the check above means something.
-      run(SCRIPTS);
+      // Unstage a.txt first so git doesn't skip the filter for an unchanged index entry.
+      git("reset", "-q", "HEAD", "--", "a.txt");
+      const control = run(SCRIPTS);
+      expect(control.status).toBe(0);
       expect(existsSync(marker)).toBe(true);
     });
 

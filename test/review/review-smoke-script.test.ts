@@ -1,0 +1,782 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { YAML } from "bun";
+import * as github from "@actions/github";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  isEntityContext,
+  isIssueCommentEvent,
+  parseGitHubContext,
+} from "../../src/github/context";
+import { prepareContext } from "../../src/create-prompt";
+import { resolveTriggerTimestamp } from "../../src/github/data/fetcher";
+import { formatStickyComment } from "../../src/review/formatter";
+import { emptyLedger } from "../../src/review/ledger";
+
+const root = join(import.meta.dir, "../..");
+const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
+const PR_NUMBER = "77";
+const REPO = "octo/repo";
+const GH_TOKEN_PLACEHOLDER = "gh-token-must-not-leak-9f8e7d";
+
+type WorkflowStep = Record<string, any>;
+
+function loadSmokeSteps(): {
+  preflight: WorkflowStep;
+  review: WorkflowStep;
+  assertStep: WorkflowStep;
+} {
+  const workflow = YAML.parse(
+    readFileSync(join(root, ".github/workflows/review-smoke.yml"), "utf8"),
+  ) as Record<string, any>;
+  const steps = workflow.jobs["review-smoke"].steps as WorkflowStep[];
+  const preflight = steps.find(
+    (step) =>
+      step.name ===
+      "Validate dispatch, secrets, and target PR; write event payload",
+  );
+  const review = steps.find(
+    (step) => step.name === "Claude Code Review (root action.yml review:true)",
+  );
+  const assertStep = steps.find(
+    (step) => step.name === "Assert review completed and published",
+  );
+  if (!preflight || !review || !assertStep) {
+    throw new Error("review-smoke.yml is missing expected steps");
+  }
+  return { preflight, review, assertStep };
+}
+
+// Minimal `gh api` stand-in. Only endpoint paths (and optional --paginate/--slurp
+// flags) are used by review-smoke.yml so the mock stays faithful to real `gh`.
+const MOCK_GH_SCRIPT = `#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -lt 1 ] || [ "$1" != "api" ]; then
+  echo "unexpected gh invocation: $*" >&2
+  exit 2
+fi
+shift
+slurp=0
+while [ "$#" -gt 0 ] && [[ "$1" == --* ]]; do
+  if [ "$1" = "--slurp" ]; then slurp=1; fi
+  shift
+done
+endpoint="\${1:-}"
+printf '%s\\n' "$endpoint" >> "$GH_FIXTURE_DIR/gh-calls.log"
+
+case "$endpoint" in
+  "repos/$GITHUB_REPOSITORY")
+    cat "$GH_FIXTURE_DIR/repo.json"
+    ;;
+  "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+    cat "$GH_FIXTURE_DIR/pr.json"
+    ;;
+  users/*)
+    name="\${endpoint#users/}"
+    if [ -f "$GH_FIXTURE_DIR/users-$name.json" ]; then
+      cat "$GH_FIXTURE_DIR/users-$name.json"
+    else
+      exit 1
+    fi
+    ;;
+  user)
+    # Installation tokens cannot call GET /user.
+    echo '{"message":"Resource not accessible by integration"}' >&2
+    exit 1
+    ;;
+  "repos/$GITHUB_REPOSITORY/issues?creator="*)
+    if [ -f "$GH_FIXTURE_DIR/actor-issues.json" ]; then
+      cat "$GH_FIXTURE_DIR/actor-issues.json"
+    else
+      echo "[]"
+    fi
+    ;;
+  "repos/$GITHUB_REPOSITORY/collaborators/"*"/permission")
+    if [ -f "$GH_FIXTURE_DIR/actor-permission.json" ]; then
+      cat "$GH_FIXTURE_DIR/actor-permission.json"
+    else
+      exit 1
+    fi
+    ;;
+  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"*)
+    comments="[]"
+    if [ -f "$GH_FIXTURE_DIR/comments.json" ]; then
+      comments="$(cat "$GH_FIXTURE_DIR/comments.json")"
+    fi
+    if [ "$slurp" -eq 1 ]; then
+      printf '[%s]\\n' "$comments"
+    else
+      printf '%s\\n' "$comments"
+    fi
+    ;;
+  *)
+    echo "mock gh: unexpected endpoint $endpoint" >&2
+    exit 1
+    ;;
+esac
+`;
+
+function makeStickyBody(headSha: string, round: number): string {
+  // Build fixtures with the action's real sticky/ledger formatter so the smoke
+  // assertion is tested against the exact format publish writes.
+  return formatStickyComment({
+    ledger: { ...emptyLedger(), round, last_reviewed_head_sha: headSha },
+    round,
+    verdict: "pass",
+    shownImportant: [],
+    nits: [],
+    preExistingCount: 0,
+    suppressed: { repeats: 0, outOfDelta: 0 },
+    headSha,
+  });
+}
+
+interface SmokeEnv {
+  dir: string;
+  binDir: string;
+  runnerTemp: string;
+  fixtures: string;
+  preflight: WorkflowStep;
+  review: WorkflowStep;
+  assertStep: WorkflowStep;
+  baseEnv: Record<string, string>;
+}
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createSmokeEnv(options?: {
+  actor?: { login: string; id: number; type: string };
+  authorAssociation?: string;
+}): SmokeEnv {
+  const dir = mkdtempSync(join(tmpdir(), "review-smoke-script-"));
+  tempDirs.push(dir);
+  const binDir = join(dir, "bin");
+  const runnerTemp = join(dir, "runner-temp");
+  const fixtures = join(dir, "fixtures");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(runnerTemp, { recursive: true });
+  mkdirSync(fixtures, { recursive: true });
+
+  const ghPath = join(binDir, "gh");
+  writeFileSync(ghPath, MOCK_GH_SCRIPT);
+  chmodSync(ghPath, 0o755);
+
+  const actor = options?.actor ?? {
+    login: "octocat",
+    id: 583231,
+    type: "User",
+  };
+  const ownerType =
+    REPO.split("/")[0] === actor.login ? "User" : "Organization";
+
+  writeFileSync(
+    join(fixtures, "repo.json"),
+    JSON.stringify({
+      name: REPO.split("/")[1],
+      full_name: REPO,
+      default_branch: "main",
+      private: false,
+      owner: { login: REPO.split("/")[0], id: 1001, type: ownerType },
+    }),
+  );
+  writeFileSync(
+    join(fixtures, "pr.json"),
+    JSON.stringify({
+      number: Number(PR_NUMBER),
+      title: "Sandbox PR",
+      body: "Manual review smoke target",
+      state: "open",
+      draft: false,
+      user: { login: "pr-author", id: 2002, type: "User" },
+      labels: [],
+      author_association: "CONTRIBUTOR",
+      created_at: "2026-12-30T10:00:00Z",
+      updated_at: "2026-12-30T11:00:00Z",
+      head: {
+        sha: HEAD_SHA,
+        ref: "sandbox-branch",
+        repo: { full_name: REPO, fork: false },
+      },
+      base: {
+        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ref: "main",
+        repo: { full_name: REPO, fork: false },
+      },
+    }),
+  );
+  writeFileSync(
+    join(fixtures, `users-${actor.login}.json`),
+    JSON.stringify({
+      login: actor.login,
+      id: actor.id,
+      node_id: "MDQ6VXNlcjU4MzIzMQ==",
+      type: actor.type,
+      avatar_url: "https://avatars.githubusercontent.com/u/583231",
+    }),
+  );
+  const association = options?.authorAssociation ?? "CONTRIBUTOR";
+  writeFileSync(
+    join(fixtures, "actor-issues.json"),
+    association
+      ? JSON.stringify([{ number: 5, author_association: association }])
+      : "[]",
+  );
+  writeFileSync(join(fixtures, "comments.json"), "[]");
+
+  const steps = loadSmokeSteps();
+  return {
+    dir,
+    binDir,
+    runnerTemp,
+    fixtures,
+    ...steps,
+    baseEnv: {
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      GH_FIXTURE_DIR: fixtures,
+      RUNNER_TEMP: runnerTemp,
+      GITHUB_REPOSITORY: REPO,
+      GITHUB_ACTOR: actor.login,
+      GITHUB_RUN_ID: "123456789",
+      GH_TOKEN: GH_TOKEN_PLACEHOLDER,
+      PR_NUMBER,
+      CONFIRM_TEST_PR: "true",
+      ANTHROPIC_API_KEY_CHECK: "anthropic-key-must-not-leak-123",
+      ANTHROPIC_BASE_URL_CHECK: "https://glm.example.invalid/api/anthropic",
+    },
+  };
+}
+
+function runScript(
+  script: string,
+  env: Record<string, string>,
+  cwd: string,
+): { exitCode: number; stdout: string; stderr: string } {
+  const scriptPath = join(cwd, `run-${Math.random().toString(36).slice(2)}.sh`);
+  writeFileSync(scriptPath, script, { mode: 0o755 });
+  const result = Bun.spawnSync(["bash", scriptPath], {
+    cwd,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    exitCode: result.exitCode,
+    stdout: result.stdout.toString(),
+    stderr: result.stderr.toString(),
+  };
+}
+
+function runPreflight(envInfo: SmokeEnv) {
+  return runScript(envInfo.preflight.run, envInfo.baseEnv, envInfo.dir);
+}
+
+describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
+  test("synthesizes a payload that passes parseGitHubContext, prepareContext and yields a valid triggerTime", async () => {
+    const envInfo = createSmokeEnv({
+      authorAssociation: "CONTRIBUTOR",
+    });
+    const preflight = runPreflight(envInfo);
+    expect(
+      preflight.exitCode,
+      `stdout:\n${preflight.stdout}\nstderr:\n${preflight.stderr}`,
+    ).toBe(0);
+
+    const eventPath = join(envInfo.runnerTemp, "review-smoke-event.json");
+    expect(existsSync(eventPath)).toBe(true);
+    const payload = JSON.parse(readFileSync(eventPath, "utf8"));
+
+    // Finding 6: real identity fields from the public users/{actor} API, no hardcoded MEMBER.
+    expect(payload.sender).toMatchObject({
+      login: "octocat",
+      id: 583231,
+      type: "User",
+    });
+    expect(payload.comment.user).toMatchObject({
+      login: "octocat",
+      id: 583231,
+      type: "User",
+    });
+    expect(payload.comment.author_association).toBe("CONTRIBUTOR");
+    expect(Number.isInteger(payload.comment.id)).toBe(true);
+    expect(payload.comment.id).toBeGreaterThan(0);
+    expect(payload.comment.body).toBe("@claude review");
+    expect(payload.issue.pull_request).toBeDefined();
+    expect(payload.issue.number).toBe(Number(PR_NUMBER));
+
+    // Finding 1: never call GET /user (unsupported by installation tokens); use public users/{actor}.
+    const calls = readFileSync(join(envInfo.fixtures, "gh-calls.log"), "utf8")
+      .trim()
+      .split("\n");
+    expect(calls).toContain("users/octocat");
+    expect(calls).not.toContain("user");
+
+    const savedEnv = {
+      GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME,
+      GITHUB_EVENT_PATH: process.env.GITHUB_EVENT_PATH,
+      GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+      GITHUB_RUN_ID: process.env.GITHUB_RUN_ID,
+      GITHUB_ACTOR: process.env.GITHUB_ACTOR,
+    };
+    const savedContext = {
+      payload: github.context.payload,
+      eventName: github.context.eventName,
+      actor: github.context.actor,
+    };
+    try {
+      process.env.GITHUB_EVENT_NAME = "issue_comment";
+      process.env.GITHUB_EVENT_PATH = eventPath;
+      process.env.GITHUB_REPOSITORY = REPO;
+      process.env.GITHUB_RUN_ID = "123456789";
+      process.env.GITHUB_ACTOR = "octocat";
+      github.context.eventName = "issue_comment";
+      github.context.payload = payload;
+      github.context.actor = "octocat";
+
+      const context = parseGitHubContext();
+      if (!isEntityContext(context) || !isIssueCommentEvent(context)) {
+        throw new Error("expected parsed issue_comment entity context");
+      }
+      expect(context.isPR).toBe(true);
+      expect(context.entityNumber).toBe(Number(PR_NUMBER));
+
+      // Public seam used by tag/run preparation: must not throw TypeError on comment.id.
+      const prepared = prepareContext(context, "999");
+      expect(prepared.eventData.eventName).toBe("issue_comment");
+      expect(prepared.triggerUsername).toBe("octocat");
+      expect(prepared.triggerUserId).toBe(583231);
+      if (prepared.eventData.eventName === "issue_comment") {
+        expect(prepared.eventData.isPR).toBe(true);
+        expect(prepared.eventData.commentId).toBe(String(payload.comment.id));
+        expect(prepared.eventData.commentBody).toBe("@claude review");
+      }
+
+      const triggerTime = await resolveTriggerTimestamp(context, {} as never);
+      expect(triggerTime).toBeDefined();
+      expect(Number.isNaN(Date.parse(triggerTime!))).toBe(false);
+      expect(Date.parse(triggerTime!)).toBe(
+        Date.parse(payload.comment.created_at),
+      );
+      expect(Number.isNaN(Date.parse(payload.comment.updated_at))).toBe(false);
+    } finally {
+      github.context.payload = savedContext.payload;
+      github.context.eventName = savedContext.eventName;
+      github.context.actor = savedContext.actor;
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test("uses real API actor type and id for a bot dispatcher without hardcoding User/MEMBER", () => {
+    const envInfo = createSmokeEnv({
+      actor: { login: "release-bot[bot]", id: 424242, type: "Bot" },
+      authorAssociation: "NONE",
+    });
+    const preflight = runPreflight(envInfo);
+    expect(
+      preflight.exitCode,
+      `stdout:\n${preflight.stdout}\nstderr:\n${preflight.stderr}`,
+    ).toBe(0);
+
+    const payload = JSON.parse(
+      readFileSync(join(envInfo.runnerTemp, "review-smoke-event.json"), "utf8"),
+    );
+    expect(payload.sender).toMatchObject({
+      login: "release-bot[bot]",
+      id: 424242,
+      type: "Bot",
+    });
+    expect(payload.comment.user).toMatchObject({
+      login: "release-bot[bot]",
+      id: 424242,
+      type: "Bot",
+    });
+    expect(payload.comment.author_association).toBe("NONE");
+  });
+
+  test("preflight fails cleanly without printing secrets when confirm_test_pr is false", () => {
+    const envInfo = createSmokeEnv();
+    const result = runScript(
+      envInfo.preflight.run,
+      { ...envInfo.baseEnv, CONFIRM_TEST_PR: "false" },
+      envInfo.dir,
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout + result.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
+    expect(result.stdout + result.stderr).not.toContain(
+      "anthropic-key-must-not-leak-123",
+    );
+  });
+});
+
+function runAssertScenario(options: {
+  mode?: "observe" | "enforce";
+  outcome: string;
+  verdict: string;
+  round?: string;
+  importantCount?: string;
+  preSticky?: { headSha: string; round: number } | null;
+  postSticky?: { headSha?: string; round?: number } | null | "unchanged";
+  headAfter?: string;
+  envOverrides?: Record<string, string>;
+}): { exitCode: number; stdout: string; stderr: string } {
+  const envInfo = createSmokeEnv();
+  if (options.preSticky) {
+    writeFileSync(
+      join(envInfo.fixtures, "comments.json"),
+      JSON.stringify([
+        {
+          id: 501,
+          user: { login: "github-actions[bot]", type: "Bot" },
+          updated_at: "2026-12-31T02:00:00Z",
+          body: makeStickyBody(
+            options.preSticky.headSha,
+            options.preSticky.round,
+          ),
+        },
+      ]),
+    );
+  } else {
+    writeFileSync(join(envInfo.fixtures, "comments.json"), "[]");
+  }
+
+  const pre = runPreflight(envInfo);
+  expect(pre.exitCode, `preflight failed:\n${pre.stdout}\n${pre.stderr}`).toBe(
+    0,
+  );
+
+  const headAfter = options.headAfter ?? HEAD_SHA;
+  if (headAfter !== HEAD_SHA) {
+    const prJson = JSON.parse(
+      readFileSync(join(envInfo.fixtures, "pr.json"), "utf8"),
+    );
+    prJson.head.sha = headAfter;
+    writeFileSync(join(envInfo.fixtures, "pr.json"), JSON.stringify(prJson));
+  }
+
+  if (options.postSticky !== "unchanged") {
+    if (options.postSticky === null) {
+      writeFileSync(join(envInfo.fixtures, "comments.json"), "[]");
+    } else {
+      const round = options.postSticky?.round ?? Number(options.round ?? "1");
+      const headSha = options.postSticky?.headSha ?? HEAD_SHA;
+      writeFileSync(
+        join(envInfo.fixtures, "comments.json"),
+        JSON.stringify([
+          {
+            id: 501,
+            user: { login: "github-actions[bot]", type: "Bot" },
+            updated_at: "2026-12-31T02:30:00Z",
+            body: makeStickyBody(headSha, round),
+          },
+        ]),
+      );
+    }
+  }
+
+  const assertEnv: Record<string, string> = {
+    ...envInfo.baseEnv,
+    ACTION_OUTCOME: options.outcome,
+    VERDICT: options.verdict,
+    ROUND: options.round ?? "1",
+    IMPORTANT_COUNT: options.importantCount ?? "0",
+    REVIEW_MODE_INPUT: options.mode ?? "observe",
+    ...options.envOverrides,
+  };
+  const result = runScript(envInfo.assertStep.run, assertEnv, envInfo.dir);
+  const combined = result.stdout + result.stderr;
+  expect(combined).not.toContain(GH_TOKEN_PLACEHOLDER);
+  expect(combined).not.toContain("anthropic-key-must-not-leak-123");
+  return result;
+}
+
+describe("review-smoke.yml final assert gating and sticky verification", () => {
+  test("review step delegates job verdict to assert via continue-on-error and assert wires step outputs through env", () => {
+    const { review, assertStep } = loadSmokeSteps();
+    expect(review["continue-on-error"]).toBe(true);
+    expect(assertStep.if).toBe("always()");
+    expect(assertStep.env.ACTION_OUTCOME).toBe("${{ steps.review.outcome }}");
+    expect(assertStep.env.VERDICT).toBe(
+      "${{ steps.review.outputs.review_verdict || 'error' }}",
+    );
+    expect(assertStep.env.ROUND).toBe(
+      "${{ steps.review.outputs.review_round || '0' }}",
+    );
+    expect(assertStep.env.IMPORTANT_COUNT).toBe(
+      "${{ steps.review.outputs.review_important_count || '0' }}",
+    );
+    expect(assertStep.env.REVIEW_MODE_INPUT).toBe("${{ inputs.review_mode }}");
+    expect(assertStep.env.PR_NUMBER).toBe("${{ inputs.pr_number }}");
+    expect(assertStep.env.GH_TOKEN).toBe("${{ github.token }}");
+    expect(assertStep.run).not.toContain("${{");
+    const { preflight } = loadSmokeSteps();
+    expect(preflight.run).not.toContain("${{");
+  });
+
+  test("passes on observe pass/fail/escalated with outcome success and fresh sticky on current head", () => {
+    for (const [verdict, importantCount] of [
+      ["pass", "0"],
+      ["fail", "2"],
+      ["escalated", "1"],
+    ] as const) {
+      const res = runAssertScenario({
+        mode: "observe",
+        outcome: "success",
+        verdict,
+        round: "1",
+        importantCount,
+      });
+      expect(res.exitCode, `${verdict}: ${res.stdout}\n${res.stderr}`).toBe(0);
+      expect(res.stdout).toContain("Smoke PASSED");
+    }
+  });
+
+  test("passes on enforce pass with outcome success", () => {
+    const res = runAssertScenario({
+      mode: "enforce",
+      outcome: "success",
+      verdict: "pass",
+      round: "1",
+      importantCount: "0",
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain("Smoke PASSED");
+  });
+
+  test("accepts non-zero review outcome only for enforce findings-gate verdicts backed by open Important", () => {
+    const failGate = runAssertScenario({
+      mode: "enforce",
+      outcome: "failure",
+      verdict: "fail",
+      round: "1",
+      importantCount: "2",
+    });
+    expect(failGate.exitCode, failGate.stdout + failGate.stderr).toBe(0);
+    expect(failGate.stdout).toContain("Smoke PASSED");
+
+    const escalatedGate = runAssertScenario({
+      mode: "enforce",
+      outcome: "failure",
+      verdict: "escalated",
+      round: "3",
+      importantCount: "1",
+    });
+    expect(
+      escalatedGate.exitCode,
+      escalatedGate.stdout + escalatedGate.stderr,
+    ).toBe(0);
+    expect(escalatedGate.stdout).toContain("Smoke PASSED");
+
+    const rejected: Array<Parameters<typeof runAssertScenario>[0]> = [
+      // observe must complete with outcome success even for findings verdicts.
+      {
+        mode: "observe",
+        outcome: "failure",
+        verdict: "fail",
+        importantCount: "1",
+      },
+      {
+        mode: "observe",
+        outcome: "failure",
+        verdict: "pass",
+        importantCount: "0",
+      },
+      // runtime / config / non-success run conclude as error verdict with failure outcome.
+      {
+        mode: "enforce",
+        outcome: "failure",
+        verdict: "error",
+        importantCount: "0",
+      },
+      {
+        mode: "observe",
+        outcome: "failure",
+        verdict: "error",
+        importantCount: "0",
+      },
+      // pass verdict must never pair with a failed review step outcome.
+      {
+        mode: "enforce",
+        outcome: "failure",
+        verdict: "pass",
+        importantCount: "0",
+      },
+      // escalated without open Important exits 0 in enforce, so outcome failure is not the findings gate.
+      {
+        mode: "enforce",
+        outcome: "failure",
+        verdict: "escalated",
+        importantCount: "0",
+      },
+      {
+        mode: "enforce",
+        outcome: "failure",
+        verdict: "fail",
+        importantCount: "0",
+      },
+      // skipped/cancelled review outcomes never pass.
+      {
+        mode: "observe",
+        outcome: "skipped",
+        verdict: "pass",
+        importantCount: "0",
+      },
+      {
+        mode: "enforce",
+        outcome: "cancelled",
+        verdict: "fail",
+        importantCount: "1",
+      },
+      // skipped verdict is never a smoke pass.
+      {
+        mode: "observe",
+        outcome: "success",
+        verdict: "skipped",
+        importantCount: "0",
+      },
+      {
+        mode: "enforce",
+        outcome: "success",
+        verdict: "skipped",
+        importantCount: "0",
+      },
+    ];
+    for (const scenario of rejected) {
+      const res = runAssertScenario(scenario);
+      expect(
+        res.exitCode,
+        `expected failure for ${JSON.stringify(scenario)} but got 0:\n${res.stdout}`,
+      ).toBe(1);
+      expect(res.stdout + res.stderr).not.toContain("Smoke PASSED");
+      expect(res.stdout + res.stderr).toContain("::error::");
+    }
+  });
+
+  test("rejects skipped/error verdicts and invalid rounds", () => {
+    for (const verdict of ["skipped", "error", "", "unknown"]) {
+      const res = runAssertScenario({
+        outcome: "success",
+        verdict,
+        round: "1",
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.stdout + res.stderr).not.toContain("Smoke PASSED");
+    }
+    for (const round of ["0", "-1", "abc", ""]) {
+      const res = runAssertScenario({
+        outcome: "success",
+        verdict: "pass",
+        round,
+      });
+      expect(res.exitCode).toBe(1);
+    }
+  });
+
+  test("fails when sticky Review Ledger is missing even if verdict/round claim completion", () => {
+    for (const verdict of ["pass", "fail", "escalated"]) {
+      const res = runAssertScenario({
+        outcome: "success",
+        verdict,
+        round: "1",
+        postSticky: null,
+      });
+      expect(res.exitCode, `expected failure for ${verdict}`).toBe(1);
+      expect(res.stdout).not.toContain("Smoke PASSED");
+      expect(res.stdout + res.stderr).toContain("::error::");
+    }
+  });
+
+  test("fails when pre-existing sticky was not updated by this run", () => {
+    const res = runAssertScenario({
+      outcome: "success",
+      verdict: "pass",
+      round: "1",
+      preSticky: { headSha: HEAD_SHA, round: 1 },
+      postSticky: "unchanged",
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout).not.toContain("Smoke PASSED");
+    expect(res.stdout + res.stderr).toContain("::error::");
+  });
+
+  test("passes when a pre-existing sticky is updated to this run's new round", () => {
+    const res = runAssertScenario({
+      outcome: "success",
+      verdict: "pass",
+      round: "2",
+      preSticky: { headSha: HEAD_SHA, round: 1 },
+      postSticky: { headSha: HEAD_SHA, round: 2 },
+    });
+    expect(res.exitCode, res.stdout + res.stderr).toBe(0);
+    expect(res.stdout).toContain("Smoke PASSED");
+  });
+
+  test("fails when sticky ledger head or round does not match current PR head and review_round", () => {
+    const wrongRound = runAssertScenario({
+      outcome: "success",
+      verdict: "pass",
+      round: "2",
+      postSticky: { headSha: HEAD_SHA, round: 1 },
+    });
+    expect(wrongRound.exitCode).toBe(1);
+    expect(wrongRound.stdout).not.toContain("Smoke PASSED");
+
+    const otherHead = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const wrongHead = runAssertScenario({
+      outcome: "success",
+      verdict: "pass",
+      round: "1",
+      postSticky: { headSha: otherHead, round: 1 },
+    });
+    expect(wrongHead.exitCode).toBe(1);
+    expect(wrongHead.stdout).not.toContain("Smoke PASSED");
+  });
+
+  test("fails when PR head moved during the smoke run", () => {
+    const res = runAssertScenario({
+      outcome: "success",
+      verdict: "pass",
+      round: "1",
+      headAfter: "cccccccccccccccccccccccccccccccccccccccc",
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout).not.toContain("Smoke PASSED");
+  });
+
+  test("never interpolates untrusted structured outputs into shell", () => {
+    const envInfo = createSmokeEnv();
+    const marker = join(envInfo.dir, "injected");
+    const malicious = `pass$(touch ${marker})`;
+    const res = runScript(
+      envInfo.assertStep.run,
+      {
+        ...envInfo.baseEnv,
+        ACTION_OUTCOME: "success",
+        VERDICT: malicious,
+        ROUND: `1$(touch ${marker})`,
+        IMPORTANT_COUNT: "0",
+        REVIEW_MODE_INPUT: "observe",
+      },
+      envInfo.dir,
+    );
+    expect(res.exitCode).toBe(1);
+    expect(existsSync(marker)).toBe(false);
+  });
+});

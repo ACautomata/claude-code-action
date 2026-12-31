@@ -23,13 +23,13 @@ function structured(findings: unknown[]): string {
 function setup(options: {
   state?: ReviewState;
   github?: InMemoryGitHubPort;
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
 }) {
   const store = new MemoryStateStore();
   const state = options.state ?? makeState();
   store.state = JSON.parse(JSON.stringify(state)) as ReviewState;
   const github = options.github ?? new InMemoryGitHubPort();
-  const env = {
+  const env: Record<string, string | undefined> = {
     REVIEW_MODE: state.config.mode,
     STRUCTURED_OUTPUT: structured([makeRawFinding()]),
     REVIEW_RUN_CONCLUSION: "success",
@@ -224,14 +224,14 @@ describe("publish review flow", () => {
     ];
 
     for (const [name, envOverrides] of errorCases) {
-      test(`marks ${name} as error with zero writes in observe mode`, async () => {
+      test(`marks ${name} as error with exit 1 and zero writes in observe mode`, async () => {
         const { store, github, env } = setup({ env: envOverrides });
         const result = await runPublishReview({ github, store, env });
         expect(result.outputs.review_verdict).toBe("error");
         expect(result.outputs.review_ledger).toBe(
           JSON.stringify(emptyLedger()),
         );
-        expect(result.exitCode).toBe(0);
+        expect(result.exitCode).toBe(1);
         expect(github.writes).toEqual([]);
         expect(result.summary).toContain("`error`");
       });
@@ -247,6 +247,48 @@ describe("publish review flow", () => {
         expect(github.writes).toEqual([]);
       });
     }
+  });
+
+  test("missing or non-success run conclusion is an error even if structured output is present", async () => {
+    for (const runConclusion of ["", "cancelled"]) {
+      const { store, github, env } = setup({
+        env: { REVIEW_RUN_CONCLUSION: runConclusion },
+      });
+      const result = await runPublishReview({ github, store, env });
+      expect(result.outputs.review_verdict).toBe("error");
+      expect(result.exitCode).toBe(1);
+      expect(github.writes).toEqual([]);
+      expect(result.summary).toContain(runConclusion || "missing");
+    }
+  });
+
+  test("undefined run conclusion is an error in both modes even if structured output is present", async () => {
+    for (const mode of ["observe", "enforce"] as const) {
+      const state = makeState({ config: defaultConfig({ mode }) });
+      const { store, github, env } = setup({
+        state,
+        env: { REVIEW_RUN_CONCLUSION: undefined },
+      });
+      const result = await runPublishReview({ github, store, env });
+      expect(result.outputs.review_verdict).toBe("error");
+      expect(result.exitCode).toBe(1);
+      expect(github.writes).toEqual([]);
+      expect(result.summary).toContain("missing");
+    }
+  });
+
+  test("shouldRun=false skip stays exit 0 even when run conclusion is undefined", async () => {
+    const state = makeState({
+      gate: defaultGate({ shouldRun: false, reason: "draft" }),
+    });
+    const { store, github, env } = setup({
+      state,
+      env: { REVIEW_RUN_CONCLUSION: undefined },
+    });
+    const result = await runPublishReview({ github, store, env });
+    expect(result.outputs.review_verdict).toBe("skipped");
+    expect(result.exitCode).toBe(0);
+    expect(github.writes).toEqual([]);
   });
 
   test("fatal config error exits 1 even in observe mode with zero writes", async () => {
@@ -298,7 +340,7 @@ describe("publish review flow", () => {
       env: observe.env,
     });
     expect(observeResult.outputs.review_verdict).toBe("error");
-    expect(observeResult.exitCode).toBe(0);
+    expect(observeResult.exitCode).toBe(1);
     expect(observe.github.writes).toEqual([]);
 
     const enforceState = makeState({
@@ -399,7 +441,7 @@ describe("publish review flow", () => {
       },
     });
     expect(observe.outputs.review_verdict).toBe("error");
-    expect(observe.exitCode).toBe(0);
+    expect(observe.exitCode).toBe(1);
     expect(github.writes).toEqual([]);
     expect(JSON.parse(observe.outputs.review_ledger)).toEqual(emptyLedger());
 
@@ -423,7 +465,7 @@ describe("publish review flow", () => {
     const { store, env } = setup({ github });
     const result = await runPublishReview({ github, store, env });
     expect(result.outputs.review_verdict).toBe("error");
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(1);
     expect(github.writes).toEqual([]);
     expect(result.summary).toContain("Could not verify the pull request head");
   });
@@ -562,7 +604,7 @@ describe("verdict and exit code matrix", () => {
         outcome: "error",
       },
       verdict: "error",
-      exit: 0,
+      exit: 1,
     },
     {
       name: "enforce error",

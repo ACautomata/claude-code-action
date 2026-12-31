@@ -1,0 +1,499 @@
+# Manual end-to-end smoke for the root action.yml `review: true` pipeline
+# (review-prepare -> Claude run -> review-publish -> verdict/exit-code contract).
+#
+# How to run (maintainers only; Actions -> Review Smoke -> Run workflow):
+#   1. Pick an open, non-draft, non-fork, trusted dedicated test/sandbox PR in this
+#      repository. Keep the target PR open while the run executes.
+#      Trust boundary: this workflow checks out the target PR head
+#      (`ref: refs/pull/<pr_number>/head`) and executes that head's code (`uses: ./`)
+#      in a job where `ANTHROPIC_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) and a
+#      write-scoped `GITHUB_TOKEN` (`pull-requests: write`, `issues: write`) are
+#      available. Any commit pushed to that PR's branch therefore runs with access
+#      to those secrets. Never point it at an untrusted PR, or a PR whose branch
+#      external/untrusted contributors can push to — use only a trusted dedicated
+#      test/sandbox PR maintained solely by trusted collaborators.
+#   2. Enter `pr_number` and check `confirm_test_pr`. Optionally switch
+#      `review_mode` to `enforce` to also verify enforce exit-code behavior.
+#   3. Requires repository secret `ANTHROPIC_API_KEY` and variable
+#      `ANTHROPIC_BASE_URL` (Zhipu GLM endpoint). Missing configuration,
+#      unconfirmed dispatch, fork/draft/closed PRs, or a `skipped`/`error`
+#      review verdict all fail the job with an explicit ::error:: message.
+#   4. Acceptance is a completed published review (`pass`, `fail`, or
+#      `escalated` verdict with round >= 1) whose sticky Review Ledger exists on
+#      the current PR head for this run. In `observe` findings never block, so
+#      the review step must succeed; in `enforce`, a non-zero `fail` or open
+#      `escalated` findings gate is still a smoke pass, while runtime or config
+#      errors and `skipped`/`error` verdicts always fail the smoke.
+
+name: Review Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, non-fork); its head code runs with secrets"
+        required: true
+        type: string
+      confirm_test_pr:
+        description: "Confirm PR #pr_number is a trusted dedicated test PR allowed to execute its head code with ANTHROPIC_API_KEY and receive sticky summary, inline review comments, and labels"
+        required: true
+        type: boolean
+        default: false
+      review_mode:
+        description: "Review gating mode (enforce also exits 1 on open Important findings)"
+        required: true
+        type: choice
+        options:
+          - observe
+          - enforce
+        default: observe
+
+permissions:
+  contents: read
+
+# Serialize review runs per PR so two dispatches never race on the sticky ledger.
+concurrency:
+  group: claude-review-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  review-smoke:
+    # This job calls Claude, so it runs on GitHub's egress-firewall runner, which
+    # filters the job's outbound network traffic (allow list: .github/egress-firewall.yaml).
+    runs-on: ubuntu-24.04-firewall
+    permissions:
+      contents: read # checkout and read REVIEW.md from the base/default branch
+      pull-requests: write # inline review comments and resolving own threads
+      issues: write # sticky summary comment and subscription label
+    env:
+      # Anthropic-compatible endpoint (Zhipu GLM maps claude-* model names server-side)
+      ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Route opus/fable to GLM-5.4 and the rest (sonnet/haiku/auto-mode classifier) to GLM-5.3-Flash
+      ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4[1m]"
+      ANTHROPIC_DEFAULT_FABLE_MODEL: "glm-5.4[1m]"
+      ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
+      CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
+      API_TIMEOUT_MS: "3000000"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    steps:
+      - name: Validate dispatch, secrets, and target PR; write event payload
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          CONFIRM_TEST_PR: ${{ inputs.confirm_test_pr }}
+          GH_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY_CHECK: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_BASE_URL_CHECK: ${{ vars.ANTHROPIC_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_TEST_PR" != "true" ]; then
+            echo "::error::Review smoke requires confirm_test_pr=true. It runs the target PR head code with secrets and posts review comments; select only a trusted dedicated test PR."
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::pr_number must be a positive integer (got '$PR_NUMBER')."
+            exit 1
+          fi
+          if [ -z "${ANTHROPIC_API_KEY_CHECK:-}" ] || [ -z "${ANTHROPIC_BASE_URL_CHECK:-}" ]; then
+            echo "::error::Review smoke is not configured: secret ANTHROPIC_API_KEY and variable ANTHROPIC_BASE_URL must both be set."
+            exit 1
+          fi
+          repo_json=""
+          for attempt in 1 2 3; do
+            if repo_json=$(gh api "repos/$GITHUB_REPOSITORY" 2>/dev/null); then
+              break
+            fi
+            repo_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$repo_json" ]; then
+            echo "::error::Could not load repository $GITHUB_REPOSITORY from the GitHub API."
+            exit 1
+          fi
+          pr_json=""
+          for attempt in 1 2 3; do
+            if pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" 2>/dev/null); then
+              break
+            fi
+            pr_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$pr_json" ]; then
+            echo "::error::Could not load pull request #$PR_NUMBER in $GITHUB_REPOSITORY (does it exist?)."
+            exit 1
+          fi
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
+          base_repo=$(jq -r '.base.repo.full_name // ""' <<<"$pr_json")
+          head_fork=$(jq -r '.head.repo.fork // false' <<<"$pr_json")
+          state=$(jq -r '.state // ""' <<<"$pr_json")
+          draft=$(jq -r '.draft // false' <<<"$pr_json")
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$base_repo" != "$GITHUB_REPOSITORY" ] || [ "$head_fork" = "true" ]; then
+            echo "::error::PR #$PR_NUMBER is from a fork or external base ($head_repo -> $base_repo); review smoke only runs on non-fork PRs in $GITHUB_REPOSITORY."
+            exit 1
+          fi
+          if [ "$state" != "open" ] || [ "$draft" = "true" ]; then
+            echo "::error::PR #$PR_NUMBER must be an open, non-draft PR (state=$state, draft=$draft); draft PRs are skipped by review."
+            exit 1
+          fi
+
+          # Resolve the real dispatcher identity from the public users/{actor}
+          # endpoint (installation tokens cannot call GET /user). Never fall
+          # back to a fabricated id/type: permission checks still run against
+          # the GitHub collaborator-permission API inside review-prepare.
+          actor_json=""
+          for attempt in 1 2 3; do
+            if actor_json=$(gh api "users/$GITHUB_ACTOR" 2>/dev/null); then
+              break
+            fi
+            actor_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$actor_json" ]; then
+            echo "::error::Could not load user $GITHUB_ACTOR from the GitHub API (users/$GITHUB_ACTOR)."
+            exit 1
+          fi
+          actor_login=$(jq -r '.login // ""' <<<"$actor_json")
+          actor_id=$(jq -r '.id // 0' <<<"$actor_json")
+          actor_type=$(jq -r '.type // ""' <<<"$actor_json")
+          if [ -z "$actor_login" ] || ! [[ "$actor_id" =~ ^[1-9][0-9]*$ ]] || [ -z "$actor_type" ]; then
+            echo "::error::Invalid user object returned for $GITHUB_ACTOR by users/$GITHUB_ACTOR."
+            exit 1
+          fi
+
+          # Prefer the real GitHub-computed author_association from one of the
+          # actor's issues/PRs in this repository; otherwise derive a safe value
+          # from repo ownership or collaborator permission lookup. Command
+          # permission gating never relies on author_association.
+          author_association=""
+          if assoc_json=$(gh api "repos/$GITHUB_REPOSITORY/issues?creator=$GITHUB_ACTOR&state=all&per_page=1" 2>/dev/null); then
+            if [ -n "$assoc_json" ]; then
+              author_association=$(jq -r 'if type == "array" and (.[0].author_association | type) == "string" then .[0].author_association else "" end' <<<"$assoc_json" 2>/dev/null || true)
+            fi
+          fi
+          if [ -z "$author_association" ]; then
+            repo_owner_login=$(jq -r '.owner.login // ""' <<<"$repo_json")
+            repo_owner_type=$(jq -r '.owner.type // ""' <<<"$repo_json")
+            if [ "$actor_login" = "$repo_owner_login" ] && [ "$repo_owner_type" = "User" ]; then
+              author_association="OWNER"
+            else
+              permission_json='{}'
+              permission_json=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" 2>/dev/null || true)
+              if [ -z "$permission_json" ]; then permission_json='{}'; fi
+              permission=$(jq -r '.permission // ""' <<<"$permission_json" 2>/dev/null || true)
+              case "$permission" in
+                admin|maintain|write) author_association="COLLABORATOR" ;;
+                *) author_association="NONE" ;;
+              esac
+            fi
+          fi
+          case "$author_association" in
+            OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR|FIRST_TIMER|FIRST_TIME_CONTRIBUTOR|MANNEQUIN|NONE) ;;
+            *) author_association="NONE" ;;
+          esac
+
+          # Snapshot pre-run sticky state so the final assertion cannot pass on
+          # an old sticky comment left over from a previous run.
+          head_before=$(jq -r '.head.sha // ""' <<<"$pr_json")
+          printf '%s' "$head_before" > "$RUNNER_TEMP/review-smoke-head-before.sha"
+          sticky_marker='<!-- claude-review-summary:v1 -->'
+          comments_before_json=""
+          for attempt in 1 2 3; do
+            if comments_before_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null); then
+              break
+            fi
+            comments_before_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$comments_before_json" ]; then
+            echo "::error::Could not list comments on PR #$PR_NUMBER to snapshot pre-run sticky state."
+            exit 1
+          fi
+          jq --arg marker "$sticky_marker" '
+            (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+            | map(select((.body | type) == "string" and (.body | startswith($marker))))
+            | .[0].id // empty
+          ' <<<"$comments_before_json" > "$RUNNER_TEMP/review-smoke-sticky-before.id"
+          jq --arg marker "$sticky_marker" -j '
+            (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+            | map(select((.body | type) == "string" and (.body | startswith($marker))))
+            | .[0].body // ""
+          ' <<<"$comments_before_json" > "$RUNNER_TEMP/review-smoke-sticky-before.body"
+
+          # review-prepare supports pull_request and issue_comment events, not
+          # workflow_dispatch. Synthesize an authorized `@claude review` command
+          # comment from the dispatcher with standard issue_comment fields:
+          # command_review runs a full review even when the sticky ledger is
+          # converged or already saw this head, and leaves the subscription
+          # label unchanged.
+          api_base="${GITHUB_API_URL:-https://api.github.com}"
+          server_base="${GITHUB_SERVER_URL:-https://github.com}"
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          comment_id="$GITHUB_RUN_ID"
+          if ! [[ "$comment_id" =~ ^[1-9][0-9]*$ ]]; then
+            comment_id="1"
+          fi
+          pr_api_url="$api_base/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          comment_api_url="$api_base/repos/$GITHUB_REPOSITORY/issues/comments/$comment_id"
+          comment_html_url="$server_base/$GITHUB_REPOSITORY/pull/$PR_NUMBER#issuecomment-$comment_id"
+
+          jq -n \
+            --argjson repository "$repo_json" \
+            --argjson issue "$pr_json" \
+            --argjson user "$actor_json" \
+            --argjson commentId "$comment_id" \
+            --arg authorAssociation "$author_association" \
+            --arg now "$now" \
+            --arg prUrl "$pr_api_url" \
+            --arg commentApiUrl "$comment_api_url" \
+            --arg commentHtmlUrl "$comment_html_url" \
+            '{
+              action: "created",
+              repository: $repository,
+              sender: $user,
+              issue: ($issue + { pull_request: { url: $prUrl } }),
+              comment: {
+                id: $commentId,
+                body: "@claude review",
+                user: $user,
+                author_association: $authorAssociation,
+                created_at: $now,
+                updated_at: $now,
+                url: $commentApiUrl,
+                html_url: $commentHtmlUrl
+              }
+            }' > "$RUNNER_TEMP/review-smoke-event.json"
+          echo "Preflight OK: prepared @claude review event for non-fork PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
+
+      - name: Checkout pull request head
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/pull/${{ inputs.pr_number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Claude Code Review (root action.yml review:true)
+        id: review
+        # Let the final assert step decide the job result uniformly: enforce
+        # findings gates (fail/escalated with open Important) legitimately exit
+        # non-zero and must not leave the job red when "Smoke PASSED" is logged.
+        continue-on-error: true
+        uses: ./
+        env:
+          # Override the process event for composite steps so review-prepare and
+          # run.ts see the synthetic issue_comment command above.
+          GITHUB_EVENT_NAME: issue_comment
+          GITHUB_EVENT_PATH: ${{ runner.temp }}/review-smoke-event.json
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          review: true
+          review_mode: ${{ inputs.review_mode }}
+          # Review mode appends its own read-only --allowedTools and built-in
+          # REVIEW_DISALLOWED_TOOLS, and merges this --disallowedTools list.
+          claude_args: |
+            --permission-mode auto
+            --model "claude-opus-4-7"
+            --disallowedTools "Bash(gh pr merge:*),Bash(git push:*),Bash(git commit:*)"
+
+      - name: Assert review completed and published
+        if: always()
+        shell: bash
+        env:
+          ACTION_OUTCOME: ${{ steps.review.outcome }}
+          VERDICT: ${{ steps.review.outputs.review_verdict || 'error' }}
+          ROUND: ${{ steps.review.outputs.review_round || '0' }}
+          IMPORTANT_COUNT: ${{ steps.review.outputs.review_important_count || '0' }}
+          REVIEW_MODE_INPUT: ${{ inputs.review_mode }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Keep all step outputs and inputs in quoted env vars (never GitHub
+          # expression syntax inside run), and never echo secrets or raw
+          # comment bodies that could carry workflow commands or credentials.
+          fail_smoke() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [[ ! "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
+            fail_smoke "Invalid PR_NUMBER for review smoke assertion."
+          fi
+          case "${REVIEW_MODE_INPUT:-}" in
+            observe|enforce) ;;
+            *)
+              fail_smoke "Invalid review_mode input for review smoke assertion."
+              ;;
+          esac
+
+          echo "action outcome=$ACTION_OUTCOME review_mode=$REVIEW_MODE_INPUT verdict=$VERDICT round=$ROUND open_important=$IMPORTANT_COUNT"
+
+          case "$VERDICT" in
+            pass|fail|escalated)
+              ;;
+            skipped)
+              fail_smoke "Review smoke got verdict 'skipped' (action outcome=$ACTION_OUTCOME): no review ran. Check step summary and confirm the target PR is open, non-draft, non-fork, and dispatched by a write-access user."
+              ;;
+            *)
+              fail_smoke "Review smoke got verdict '$VERDICT' (action outcome=$ACTION_OUTCOME): review did not produce a valid published conclusion. See the step summary."
+              ;;
+          esac
+
+          if ! [[ "$ROUND" =~ ^[1-9][0-9]*$ ]]; then
+            fail_smoke "Review reported verdict '$VERDICT' but invalid round '$ROUND'."
+          fi
+
+          # steps.review.outcome is the pre-continue-on-error outcome of the
+          # composite step: success whenever publish exited 0, failure when
+          # review-publish exited 1 (or skipped/cancelled when not completed).
+          gate_exit_expected=false
+          if [ "$ACTION_OUTCOME" = "success" ]; then
+            gate_exit_expected=false
+          elif [ "$ACTION_OUTCOME" = "failure" ] && [ "$REVIEW_MODE_INPUT" = "enforce" ]; then
+            case "$VERDICT" in
+              fail|escalated)
+                if [[ "$IMPORTANT_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+                  gate_exit_expected=true
+                else
+                  fail_smoke "Review exited non-zero with verdict '$VERDICT' but open Important count '$IMPORTANT_COUNT' does not match an enforce findings gate."
+                fi
+                ;;
+              *)
+                fail_smoke "Review step failed (outcome=failure) with verdict '$VERDICT': runtime, configuration, or publish errors fail the smoke in every mode."
+                ;;
+            esac
+          else
+            fail_smoke "Review step outcome '$ACTION_OUTCOME' is not acceptable for verdict '$VERDICT' in mode '$REVIEW_MODE_INPUT' (observe requires outcome=success)."
+          fi
+
+          # Verify against GitHub that the sticky Review Ledger was actually
+          # published/updated by this run for the PR's current head, rather than
+          # trusting verdict/round outputs (upsert-sticky failures are warnings).
+          api_root="repos/$GITHUB_REPOSITORY"
+          pr_after_json=""
+          for attempt in 1 2 3; do
+            if pr_after_json=$(gh api "$api_root/pulls/$PR_NUMBER" 2>/dev/null); then
+              break
+            fi
+            pr_after_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$pr_after_json" ]; then
+            fail_smoke "Could not load pull request #$PR_NUMBER from the GitHub API to verify the published review."
+          fi
+          current_head=$(jq -r '.head.sha // ""' <<<"$pr_after_json")
+          if ! [[ "$current_head" =~ ^[0-9a-f]{7,40}$ ]]; then
+            fail_smoke "Pull request #$PR_NUMBER has an invalid current head SHA."
+          fi
+
+          before_head=""
+          if [ -f "$RUNNER_TEMP/review-smoke-head-before.sha" ]; then
+            before_head=$(cat "$RUNNER_TEMP/review-smoke-head-before.sha")
+          fi
+          if [ -n "$before_head" ] && [ "$before_head" != "$current_head" ]; then
+            fail_smoke "Pull request #$PR_NUMBER head changed during review smoke; refusing to pass on a moved head."
+          fi
+
+          comments_after_json=""
+          for attempt in 1 2 3; do
+            if comments_after_json=$(gh api --paginate --slurp "$api_root/issues/$PR_NUMBER/comments?per_page=100" 2>/dev/null); then
+              break
+            fi
+            comments_after_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$comments_after_json" ]; then
+            fail_smoke "Could not list issue comments on PR #$PR_NUMBER to verify the Review Ledger sticky."
+          fi
+
+          sticky_marker='<!-- claude-review-summary:v1 -->'
+          sticky_after_json=$(jq -c --arg marker "$sticky_marker" '
+            (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+            | map(select((.body | type) == "string" and (.body | startswith($marker))))
+            | .[0] // empty
+          ' <<<"$comments_after_json")
+          if [ -z "$sticky_after_json" ]; then
+            fail_smoke "Review Ledger sticky summary was not found on PR #$PR_NUMBER after review; sticky publish failed or wrote nothing."
+          fi
+
+          sticky_before_id=""
+          if [ -f "$RUNNER_TEMP/review-smoke-sticky-before.id" ]; then
+            sticky_before_id=$(cat "$RUNNER_TEMP/review-smoke-sticky-before.id")
+          fi
+          sticky_before_body="$RUNNER_TEMP/review-smoke-sticky-before.body"
+          after_body_file="$RUNNER_TEMP/review-smoke-sticky-after.body"
+          jq -j '.body' <<<"$sticky_after_json" > "$after_body_file"
+
+          if [ -n "$sticky_before_id" ] && [ -f "$sticky_before_body" ] && cmp -s "$sticky_before_body" "$after_body_file"; then
+            fail_smoke "Review Ledger sticky summary on PR #$PR_NUMBER was not updated during this run (body unchanged from pre-run snapshot)."
+          fi
+
+          # Decode the hidden marker written by encodeLedgerMarker():
+          # <!-- claude-review-ledger:v1:<base64url-json> --> (plus **Round:** line
+          # from formatReviewSummary/formatStickyComment). Expected values are
+          # passed as argv and body is read from a file, never spliced into code.
+          if ! python3 - "$after_body_file" "$current_head" "$ROUND" <<'PY'
+          import base64
+          import json
+          import re
+          import sys
+
+          body_path, expected_head, expected_round_raw = sys.argv[1:4]
+          expected_round = int(expected_round_raw)
+          with open(body_path, "r", encoding="utf-8") as handle:
+              body = handle.read()
+
+          matches = re.findall(
+              r"<!--\s*claude-review-ledger:v(\d+):([A-Za-z0-9_-]+)\s*-->", body
+          )
+          if not matches:
+              sys.exit("Sticky comment has no Review Ledger marker")
+          version, encoded = matches[-1]
+          if version != "1":
+              sys.exit("Sticky Review Ledger marker is not version 1")
+          try:
+              padded = encoded + "=" * (-len(encoded) % 4)
+              raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+              ledger = json.loads(raw.decode("utf-8"))
+          except Exception:
+              sys.exit("Sticky Review Ledger marker is not valid base64url JSON")
+          if not isinstance(ledger, dict):
+              sys.exit("Sticky Review Ledger payload is not an object")
+          if ledger.get("last_reviewed_head_sha") != expected_head:
+              sys.exit("Sticky Review Ledger last_reviewed_head_sha differs from current PR head")
+          round_value = ledger.get("round")
+          if (
+              not isinstance(round_value, int)
+              or isinstance(round_value, bool)
+              or round_value != expected_round
+          ):
+              sys.exit("Sticky Review Ledger round differs from review_round output")
+          if f"**Round:** {expected_round}" not in body:
+              sys.exit("Sticky summary Round line differs from review_round output")
+          if f"**Head:** `{expected_head}`" not in body:
+              sys.exit("Sticky summary Head line differs from current PR head")
+          PY
+          then
+            fail_smoke "Published Review Ledger sticky on PR #$PR_NUMBER does not match current head and review_round=$ROUND (missing, stale, or failed write)."
+          fi
+
+          if [ "$gate_exit_expected" = "true" ]; then
+            echo "Smoke PASSED: review completed and published open Important findings on current head $current_head; enforce gate correctly exited non-zero (verdict=$VERDICT, round=$ROUND)."
+          else
+            echo "Smoke PASSED: review completed and published sticky Review Ledger on current head (verdict=$VERDICT, round=$ROUND, mode=$REVIEW_MODE_INPUT)."
+          fi
