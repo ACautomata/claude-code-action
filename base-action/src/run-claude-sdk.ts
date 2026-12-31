@@ -9,6 +9,33 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk";
 import type { ParsedSdkOptions } from "./parse-sdk-options";
 import { writeExecutionFile } from "./execution-file";
+import { redactSecrets } from "./redact-secrets";
+
+const MAX_RESULT_ERROR_CHARS = 2000;
+
+function redactedErrorText(text: string, maxChars: number): string {
+  return redactSecrets(text).slice(0, maxChars);
+}
+
+function resultErrors(resultMessage: SDKResultMessage): string[] {
+  if (!("errors" in resultMessage) || !Array.isArray(resultMessage.errors)) {
+    return [];
+  }
+  return resultMessage.errors
+    .filter((entry): entry is string => typeof entry === "string" && !!entry)
+    .map((entry) => redactedErrorText(entry, MAX_RESULT_ERROR_CHARS));
+}
+
+function resultErrorText(resultMessage: SDKResultMessage): string | undefined {
+  if (
+    !("result" in resultMessage) ||
+    typeof resultMessage.result !== "string"
+  ) {
+    return undefined;
+  }
+  const text = resultMessage.result.trim();
+  return text ? redactedErrorText(text, MAX_RESULT_ERROR_CHARS) : undefined;
+}
 
 export type ClaudeRunResult = {
   executionFile?: string;
@@ -155,6 +182,9 @@ function sanitizeSdkOutput(
   // Result messages - show sanitized summary
   if (message.type === "result") {
     const resultMsg = message as SDKResultMessage;
+    const failed = resultMsg.is_error || resultMsg.subtype !== "success";
+    const errors = failed ? resultErrors(resultMsg) : [];
+    const resultText = failed ? resultErrorText(resultMsg) : undefined;
     return JSON.stringify(
       {
         type: "result",
@@ -165,6 +195,8 @@ function sanitizeSdkOutput(
         total_cost_usd: resultMsg.total_cost_usd,
         permission_denials_count: resultMsg.permission_denials?.length ?? 0,
         modelUsage: sanitizeModelUsage(resultMsg.modelUsage),
+        ...(errors.length > 0 ? { errors } : {}),
+        ...(resultText !== undefined ? { result: resultText } : {}),
       },
       null,
       2,
@@ -304,10 +336,35 @@ export async function runClaudeWithSdk(
     resultMessage.subtype === "success" && !resultMessage.is_error;
   result.conclusion = isSuccess ? "success" : "failure";
 
-  // Handle structured output
+  // Report execution failures before checking structured_output: failed runs
+  // never produce structured_output, and that message would mask the real error.
+  if (!isSuccess) {
+    if (resultMessage.subtype === "success" && resultMessage.is_error) {
+      core.error(
+        "Claude result reported subtype success with is_error:true (run did not complete successfully)",
+      );
+    }
+    const errors = resultErrors(resultMessage);
+    const resultText = resultErrorText(resultMessage);
+    if (errors.length > 0) {
+      core.error(`Execution failed: ${errors.join(", ")}`);
+    }
+    if (resultText) {
+      core.error(`Result error: ${resultText}`);
+    }
+    const details = [...errors, ...(resultText ? [resultText] : [])];
+    const detail =
+      details.length > 0
+        ? details.join("; ")
+        : resultMessage.subtype === "success" && resultMessage.is_error
+          ? "result is_error:true"
+          : resultMessage.subtype;
+    throw new Error(`Claude execution failed: ${detail}`);
+  }
+
+  // Handle structured output (only reached when the run succeeded)
   if (hasJsonSchema) {
     if (
-      isSuccess &&
       "structured_output" in resultMessage &&
       resultMessage.structured_output
     ) {
@@ -324,26 +381,6 @@ export async function runClaudeWithSdk(
         `--json-schema was provided but Claude did not return structured_output. Result subtype: ${resultMessage.subtype}`,
       );
     }
-  }
-
-  if (!isSuccess) {
-    if (resultMessage.subtype === "success" && resultMessage.is_error) {
-      core.error(
-        "Claude result reported subtype success with is_error:true (run did not complete successfully)",
-      );
-    }
-    if ("errors" in resultMessage && resultMessage.errors) {
-      core.error(`Execution failed: ${resultMessage.errors.join(", ")}`);
-    }
-    throw new Error(
-      `Claude execution failed: ${
-        resultMessage.subtype === "success" && resultMessage.is_error
-          ? "result is_error:true"
-          : "errors" in resultMessage && resultMessage.errors
-            ? resultMessage.errors.join(", ")
-            : "unknown error"
-      }`,
-    );
   }
 
   return result;

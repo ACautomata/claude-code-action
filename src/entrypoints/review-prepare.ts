@@ -89,10 +89,12 @@ async function main(): Promise<void> {
     core.warning(
       `Review preparation failed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
     );
+    core.info("Review gate decision: shouldRun=false reason=error");
     core.setOutput("should_run", "false");
     core.setOutput("prompt", "");
     core.setOutput("claude_args", "");
     core.setOutput("review_mode", parsePublishEnv(env).mode);
+    process.exitCode = 1;
   }
 }
 

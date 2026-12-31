@@ -122,7 +122,8 @@ function parseEntries(listing: Buffer, oidField: number): Map<string, Entry> {
   const entries = new Map<string, Entry>();
   const topLevel = new Set(
     readdirSync(".", { encoding: "buffer" }).map((name) =>
-      name.toString("latin1"),
+      // Buffer.from also handles a Uint8Array, whose own toString ignores latin1.
+      Buffer.from(name).toString("latin1"),
     ),
   );
   for (const line of listing.toString("latin1").split("\0")) {
