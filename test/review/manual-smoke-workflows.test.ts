@@ -164,12 +164,22 @@ describe("manual PR review and review:true smoke workflows", () => {
     // Preflight restricts head/base full_name to GITHUB_REPOSITORY; allow_fork_prs
     // avoids fork-refused when this repo is itself a fork (repo-level fork=true).
     expect(String(reviewStep.with.allow_fork_prs)).toBe("true");
-    // Event override must live in job-level env: outer uses-step env does not
-    // reach composite `${{ env.* }}` expressions, whereas job env does.
+    // Job-level env cannot use the runner context (dispatch returns HTTP 422).
+    // Job env sets only GITHUB_EVENT_NAME; preflight exports GITHUB_EVENT_PATH
+    // via GITHUB_ENV after writing the event file.
     expect(job.env.GITHUB_EVENT_NAME).toBe("issue_comment");
-    expect(job.env.GITHUB_EVENT_PATH).toBe(
-      "${{ runner.temp }}/review-smoke-event.json",
-    );
+    expect(job.env.GITHUB_EVENT_PATH).toBeUndefined();
+    for (const entry of Object.values(
+      workflow.jobs as Record<string, Record<string, any>>,
+    )) {
+      expect(JSON.stringify(entry.env ?? {})).not.toMatch(/\brunner\s*\./);
+    }
+    expect(
+      findStep(
+        job.steps,
+        "Validate dispatch, secrets, and target PR; write event payload",
+      ).run,
+    ).toContain("GITHUB_ENV");
     expect(reviewStep.env?.GITHUB_EVENT_NAME).toBeUndefined();
     expect(reviewStep.env?.GITHUB_EVENT_PATH).toBeUndefined();
     expect(reviewStep.with.claude_args).toContain("--permission-mode auto");

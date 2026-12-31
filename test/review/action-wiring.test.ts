@@ -402,25 +402,34 @@ describe("review action wiring", () => {
     )) {
       smokeCallerEnv[key] = resolveOuterExpr(String(value));
     }
+    expect(smokeJob.env.GITHUB_EVENT_NAME).toBe("issue_comment");
+    expect(smokeJob.env.GITHUB_EVENT_PATH).toBeUndefined();
+    expect(JSON.stringify(smokeJob.env)).not.toMatch(/\brunner\s*\./);
     expect(smokeReviewStep.env?.GITHUB_EVENT_NAME).toBeUndefined();
     expect(smokeReviewStep.env?.GITHUB_EVENT_PATH).toBeUndefined();
 
     const preflightStep = smokeJob.steps.find((step: Record<string, any>) =>
       String(step.name).startsWith("Validate dispatch, secrets, and target PR"),
     )!;
-    // Producer and consumer point at the exact same synthetic event file.
-    expect(preflightStep.run).toContain("$RUNNER_TEMP/review-smoke-event.json");
-    expect(smokeCallerEnv.GITHUB_EVENT_PATH).toBe(
+    // Preflight exports GITHUB_EVENT_PATH via GITHUB_ENV for subsequent steps.
+    expect(preflightStep.run).toContain(
+      `'GITHUB_EVENT_PATH=%s\\n' "$RUNNER_TEMP/review-smoke-event.json" >> "$GITHUB_ENV"`,
+    );
+    const subsequentCallerEnv: Record<string, string> = {
+      ...smokeCallerEnv,
+      GITHUB_EVENT_PATH: `${runnerTemp}/review-smoke-event.json`,
+    };
+    expect(subsequentCallerEnv.GITHUB_EVENT_PATH).toBe(
       `${runnerTemp}/review-smoke-event.json`,
     );
-    expect(smokeCallerEnv.GITHUB_EVENT_NAME).toBe("issue_comment");
+    expect(subsequentCallerEnv.GITHUB_EVENT_NAME).toBe("issue_comment");
 
     for (const step of [prepare, run]) {
       expect(
-        resolveCompositeEnv(step.env.GITHUB_EVENT_NAME, smokeCallerEnv),
+        resolveCompositeEnv(step.env.GITHUB_EVENT_NAME, subsequentCallerEnv),
       ).toBe("issue_comment");
       expect(
-        resolveCompositeEnv(step.env.GITHUB_EVENT_PATH, smokeCallerEnv),
+        resolveCompositeEnv(step.env.GITHUB_EVENT_PATH, subsequentCallerEnv),
       ).toBe(`${runnerTemp}/review-smoke-event.json`);
     }
 

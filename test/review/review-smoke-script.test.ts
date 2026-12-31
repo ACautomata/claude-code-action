@@ -240,6 +240,8 @@ function createSmokeEnv(options?: {
   writeFileSync(join(fixtures, "comments.json"), "[]");
 
   const steps = loadSmokeSteps();
+  const githubEnvFile = join(dir, "github-env");
+  writeFileSync(githubEnvFile, "");
   return {
     dir,
     binDir,
@@ -250,6 +252,7 @@ function createSmokeEnv(options?: {
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       GH_FIXTURE_DIR: fixtures,
       RUNNER_TEMP: runnerTemp,
+      GITHUB_ENV: githubEnvFile,
       GITHUB_REPOSITORY: REPO,
       GITHUB_ACTOR: actor.login,
       GITHUB_RUN_ID: "123456789",
@@ -451,6 +454,40 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
     );
   });
 
+  test("preflight exports the written event path to subsequent steps via a single GITHUB_ENV line", () => {
+    const envInfo = createSmokeEnv();
+    const result = runPreflight(envInfo);
+    expect(
+      result.exitCode,
+      `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+    ).toBe(0);
+
+    const eventPath = join(envInfo.runnerTemp, "review-smoke-event.json");
+    expect(existsSync(eventPath)).toBe(true);
+    expect(JSON.parse(readFileSync(eventPath, "utf8")).comment.body).toBe(
+      "@claude review",
+    );
+
+    // Exact single-line GITHUB_ENV entry: path only, never event contents/secrets.
+    const githubEnvText = readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8");
+    expect(githubEnvText).toBe(`GITHUB_EVENT_PATH=${eventPath}\n`);
+
+    // Subsequent composite steps see this env (from GITHUB_ENV) plus job env.
+    const subsequentJobAndGithubEnv: Record<string, string> = {
+      GITHUB_EVENT_NAME: "issue_comment",
+    };
+    for (const line of githubEnvText.trimEnd().split("\n")) {
+      const idx = line.indexOf("=");
+      subsequentJobAndGithubEnv[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+    expect(subsequentJobAndGithubEnv.GITHUB_EVENT_NAME).toBe("issue_comment");
+    expect(subsequentJobAndGithubEnv.GITHUB_EVENT_PATH).toBe(eventPath);
+    expect(existsSync(subsequentJobAndGithubEnv.GITHUB_EVENT_PATH!)).toBe(true);
+    expect(result.stdout + result.stderr).not.toContain(
+      subsequentJobAndGithubEnv.GITHUB_EVENT_PATH!,
+    );
+  });
+
   test("preflight rejects a cross-repository head repo even when head.repo.fork is false", () => {
     const envInfo = createSmokeEnv();
     const prPath = join(envInfo.fixtures, "pr.json");
@@ -471,6 +508,8 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
     expect(
       existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
     ).toBe(false);
+    // Rejected preflight never exports an event path to later steps.
+    expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
     expect(result.stdout + result.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
     expect(result.stdout + result.stderr).not.toContain(
       "anthropic-key-must-not-leak-123",
