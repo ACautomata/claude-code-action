@@ -161,6 +161,9 @@ describe("manual PR review and review:true smoke workflows", () => {
     );
     expect(reviewStep.uses).toBe("./");
     expect(String(reviewStep.with.review)).toBe("true");
+    // Preflight restricts head/base full_name to GITHUB_REPOSITORY; allow_fork_prs
+    // avoids fork-refused when this repo is itself a fork (repo-level fork=true).
+    expect(String(reviewStep.with.allow_fork_prs)).toBe("true");
     expect(reviewStep.env.GITHUB_EVENT_NAME).toBe("issue_comment");
     expect(reviewStep.env.GITHUB_EVENT_PATH).toContain(
       "review-smoke-event.json",

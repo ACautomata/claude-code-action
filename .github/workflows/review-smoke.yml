@@ -2,8 +2,9 @@
 # (review-prepare -> Claude run -> review-publish -> verdict/exit-code contract).
 #
 # How to run (maintainers only; Actions -> Review Smoke -> Run workflow):
-#   1. Pick an open, non-draft, non-fork, trusted dedicated test/sandbox PR in this
-#      repository. Keep the target PR open while the run executes.
+#   1. Pick an open, non-draft, same-repository branch PR (head and base full_name
+#      both equal this repository; this repo being itself a fork is fine) that is a
+#      trusted dedicated test/sandbox PR. Keep the target PR open while it executes.
 #      Trust boundary: this workflow checks out the target PR head
 #      (`ref: refs/pull/<pr_number>/head`) and executes that head's code (`uses: ./`)
 #      in a job where `ANTHROPIC_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) and a
@@ -16,7 +17,7 @@
 #      `review_mode` to `enforce` to also verify enforce exit-code behavior.
 #   3. Requires repository secret `ANTHROPIC_API_KEY` and variable
 #      `ANTHROPIC_BASE_URL` (Zhipu GLM endpoint). Missing configuration,
-#      unconfirmed dispatch, fork/draft/closed PRs, or a `skipped`/`error`
+#      unconfirmed dispatch, cross-repository/draft/closed PRs, or a `skipped`/`error`
 #      review verdict all fail the job with an explicit ::error:: message.
 #   4. Acceptance is a completed published review (`pass`, `fail`, or
 #      `escalated` verdict with round >= 1) whose sticky Review Ledger exists on
@@ -31,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, non-fork); its head code runs with secrets"
+        description: "PR number of a trusted dedicated test PR in this repository (open, non-draft, same-repository head and base); its head code runs with secrets"
         required: true
         type: string
       confirm_test_pr:
@@ -133,11 +134,12 @@ jobs:
           fi
           head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
           base_repo=$(jq -r '.base.repo.full_name // ""' <<<"$pr_json")
-          head_fork=$(jq -r '.head.repo.fork // false' <<<"$pr_json")
           state=$(jq -r '.state // ""' <<<"$pr_json")
           draft=$(jq -r '.draft // false' <<<"$pr_json")
-          if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$base_repo" != "$GITHUB_REPOSITORY" ] || [ "$head_fork" = "true" ]; then
-            echo "::error::PR #$PR_NUMBER is from a fork or external base ($head_repo -> $base_repo); review smoke only runs on non-fork PRs in $GITHUB_REPOSITORY."
+          # Boundary is exact head/base repository equality, not the repo-level
+          # `fork` flag: inside a forked repository every branch PR has fork=true.
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$base_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::PR #$PR_NUMBER must have both head and base in $GITHUB_REPOSITORY (head_repo=$head_repo, base_repo=$base_repo); cross-repository fork PRs are not allowed in review smoke."
             exit 1
           fi
           if [ "$state" != "open" ] || [ "$draft" = "true" ]; then
@@ -275,7 +277,7 @@ jobs:
                 html_url: $commentHtmlUrl
               }
             }' > "$RUNNER_TEMP/review-smoke-event.json"
-          echo "Preflight OK: prepared @claude review event for non-fork PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
+          echo "Preflight OK: prepared @claude review event for same-repository PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
 
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -301,6 +303,10 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           review: true
           review_mode: ${{ inputs.review_mode }}
+          # Preflight already restricts head/base full_name to GITHUB_REPOSITORY.
+          # Set allow_fork_prs so review-prepare does not refuse a same-repository
+          # branch PR as fork-refused when this repo itself has fork=true.
+          allow_fork_prs: true
           # Review mode appends its own read-only --allowedTools and built-in
           # REVIEW_DISALLOWED_TOOLS, and merges this --disallowedTools list.
           claude_args: |
@@ -345,7 +351,7 @@ jobs:
             pass|fail|escalated)
               ;;
             skipped)
-              fail_smoke "Review smoke got verdict 'skipped' (action outcome=$ACTION_OUTCOME): no review ran. Check step summary and confirm the target PR is open, non-draft, non-fork, and dispatched by a write-access user."
+              fail_smoke "Review smoke got verdict 'skipped' (action outcome=$ACTION_OUTCOME): no review ran. Check step summary and confirm the target PR is open, non-draft, a same-repository branch PR, and dispatched by a write-access user."
               ;;
             *)
               fail_smoke "Review smoke got verdict '$VERDICT' (action outcome=$ACTION_OUTCOME): review did not produce a valid published conclusion. See the step summary."

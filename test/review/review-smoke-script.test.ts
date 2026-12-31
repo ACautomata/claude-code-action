@@ -424,6 +424,76 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
       "anthropic-key-must-not-leak-123",
     );
   });
+
+  test("preflight passes a same-repository branch PR when the repository itself is a fork (head.repo.fork=true)", () => {
+    const envInfo = createSmokeEnv();
+    const prPath = join(envInfo.fixtures, "pr.json");
+    const pr = JSON.parse(readFileSync(prPath, "utf8"));
+    // Inside a forked repository, GitHub reports repo.fork=true for every branch,
+    // even when head and base belong to the exact same repository full_name.
+    pr.head.repo.fork = true;
+    pr.base.repo.fork = true;
+    writeFileSync(prPath, JSON.stringify(pr));
+
+    const result = runPreflight(envInfo);
+    expect(
+      result.exitCode,
+      `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+    ).toBe(0);
+    expect(result.stdout).toContain("Preflight OK");
+    const eventPath = join(envInfo.runnerTemp, "review-smoke-event.json");
+    expect(existsSync(eventPath)).toBe(true);
+    const payload = JSON.parse(readFileSync(eventPath, "utf8"));
+    expect(payload.issue.number).toBe(Number(PR_NUMBER));
+    expect(result.stdout + result.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
+    expect(result.stdout + result.stderr).not.toContain(
+      "anthropic-key-must-not-leak-123",
+    );
+  });
+
+  test("preflight rejects a cross-repository head repo even when head.repo.fork is false", () => {
+    const envInfo = createSmokeEnv();
+    const prPath = join(envInfo.fixtures, "pr.json");
+    const pr = JSON.parse(readFileSync(prPath, "utf8"));
+    pr.head.repo = {
+      full_name: "someone-else/claude-code-action",
+      fork: false,
+    };
+    writeFileSync(prPath, JSON.stringify(pr));
+
+    const result = runPreflight(envInfo);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout + result.stderr).toContain("::error::");
+    expect(result.stdout + result.stderr).toContain(
+      "someone-else/claude-code-action",
+    );
+    expect(result.stdout + result.stderr).toContain(REPO);
+    expect(
+      existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+    ).toBe(false);
+    expect(result.stdout + result.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
+    expect(result.stdout + result.stderr).not.toContain(
+      "anthropic-key-must-not-leak-123",
+    );
+  });
+
+  test("preflight rejects a cross-repository base repo even when head.repo.fork is false", () => {
+    const envInfo = createSmokeEnv();
+    const prPath = join(envInfo.fixtures, "pr.json");
+    const pr = JSON.parse(readFileSync(prPath, "utf8"));
+    pr.base.repo = { full_name: "upstream/other-repo", fork: false };
+    writeFileSync(prPath, JSON.stringify(pr));
+
+    const result = runPreflight(envInfo);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout + result.stderr).toContain("::error::");
+    expect(result.stdout + result.stderr).toContain("upstream/other-repo");
+    expect(result.stdout + result.stderr).toContain(REPO);
+    expect(
+      existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+    ).toBe(false);
+    expect(result.stdout + result.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
+  });
 });
 
 function runAssertScenario(options: {
