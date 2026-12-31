@@ -372,7 +372,11 @@ afterwards; this enforces normal push-invalidation semantics only, not
 protection against forged git commit timestamps. Checkout pins `ref` to
 `inputs.expected_head_sha` (never the live branch/pull ref), verifies
 `git rev-parse HEAD` matches before the model step, and keeps the post-run
-head-moved assertion against that recorded baseline.
+head-moved assertion against that recorded baseline. The final assert step
+accepts non-zero `steps.review.outcome` only for `enforce` `fail`/`escalated`
+with open Important >= 1, and symmetrically fails the smoke if `enforce`
+returns `fail`/`escalated` with open Important >= 1 while the review step
+outcome is `success` (findings gate failed to exit non-zero).
 
 ### `pull_request` events
 
