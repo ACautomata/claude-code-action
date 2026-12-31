@@ -130,6 +130,7 @@ describe("manual PR review and review:true smoke workflows", () => {
 
     const job = workflow.jobs["review-smoke"];
     expect(job["runs-on"]).toBe("ubuntu-24.04-firewall");
+    expect(job["timeout-minutes"]).toBe(90);
     expect(job.permissions).toEqual({
       contents: "read",
       "pull-requests": "write",

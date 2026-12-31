@@ -67,6 +67,9 @@ jobs:
     # This job calls Claude, so it runs on GitHub's egress-firewall runner, which
     # filters the job's outbound network traffic (allow list: .github/egress-firewall.yaml).
     runs-on: ubuntu-24.04-firewall
+    # Bound firewall-runner occupancy below GitHub's 6-hour default: API_TIMEOUT_MS
+    # allows 50 minutes and the review step uses continue-on-error.
+    timeout-minutes: 90
     permissions:
       contents: read # checkout and read REVIEW.md from the base/default branch
       pull-requests: write # inline review comments and resolving own threads

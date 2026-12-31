@@ -729,6 +729,101 @@ writeFileSync(process.env.DRIVER_OUT, JSON.stringify({
     expect(result.stdout + result.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
   });
 
+  describe("every preflight guard runs in bash with mocked gh", () => {
+    function expectRejectedBeforeEvent(envInfo: SmokeEnv, expected: string) {
+      const result = runPreflight(envInfo);
+      const combined = result.stdout + result.stderr;
+      expect(
+        result.exitCode,
+        `expected rejection for ${expected}:\n${combined}`,
+      ).toBe(1);
+      expect(combined).toContain("::error::");
+      expect(combined).toContain(expected);
+      expect(combined).not.toContain("Preflight OK");
+      expect(combined).not.toContain(GH_TOKEN_PLACEHOLDER);
+      expect(combined).not.toContain("anthropic-key-must-not-leak-123");
+      expect(
+        existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+      ).toBe(false);
+      expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+      return combined;
+    }
+
+    test.each(["0", "-3", "abc", "12x", ""])(
+      "rejects non-positive/non-integer pr_number=%p before any gh call",
+      (prNumber) => {
+        const envInfo = createSmokeEnv();
+        const combined = expectRejectedBeforeEvent(
+          { ...envInfo, baseEnv: { ...envInfo.baseEnv, PR_NUMBER: prNumber } },
+          "pr_number must be a positive integer",
+        );
+        expect(combined).not.toContain("gh-calls");
+        expect(existsSync(join(envInfo.fixtures, "gh-calls.log"))).toBe(false);
+      },
+    );
+
+    test.each(["ANTHROPIC_API_KEY_CHECK", "ANTHROPIC_BASE_URL_CHECK"])(
+      "rejects missing secret configuration (%s empty) before any gh call",
+      (key) => {
+        const envInfo = createSmokeEnv();
+        expectRejectedBeforeEvent(
+          { ...envInfo, baseEnv: { ...envInfo.baseEnv, [key]: "" } },
+          "is not configured",
+        );
+        expect(existsSync(join(envInfo.fixtures, "gh-calls.log"))).toBe(false);
+      },
+    );
+
+    test("rejects confirm_test_pr=true with non-exact string (e.g. TRUE) before any gh call", () => {
+      const envInfo = createSmokeEnv();
+      const result = runScript(
+        envInfo.preflight.run,
+        { ...envInfo.baseEnv, CONFIRM_TEST_PR: "TRUE" },
+        envInfo.dir,
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout + result.stderr).toContain("confirm_test_pr=true");
+      expect(existsSync(join(envInfo.fixtures, "gh-calls.log"))).toBe(false);
+    });
+
+    test.each([
+      ["closed", "closed"],
+      ["merged/closed state string", "merged"],
+    ])("rejects PR with state=%s", (_label, state) => {
+      const envInfo = createSmokeEnv();
+      const prPath = join(envInfo.fixtures, "pr.json");
+      const pr = JSON.parse(readFileSync(prPath, "utf8"));
+      pr.state = state;
+      writeFileSync(prPath, JSON.stringify(pr));
+      expectRejectedBeforeEvent(envInfo, `state=${state}`);
+    });
+
+    test("rejects a draft PR even when state is open", () => {
+      const envInfo = createSmokeEnv();
+      const prPath = join(envInfo.fixtures, "pr.json");
+      const pr = JSON.parse(readFileSync(prPath, "utf8"));
+      pr.draft = true;
+      writeFileSync(prPath, JSON.stringify(pr));
+      expectRejectedBeforeEvent(envInfo, "draft=true");
+    });
+
+    test("rejects a fork head from another repository even when labels and secrets are present", () => {
+      const envInfo = createSmokeEnv();
+      const prPath = join(envInfo.fixtures, "pr.json");
+      const pr = JSON.parse(readFileSync(prPath, "utf8"));
+      pr.head.repo = {
+        full_name: "someone-else/claude-code-action",
+        fork: true,
+      };
+      writeFileSync(prPath, JSON.stringify(pr));
+      const combined = expectRejectedBeforeEvent(
+        envInfo,
+        "cross-repository fork PRs are not allowed in review smoke",
+      );
+      expect(combined).toContain("someone-else/claude-code-action");
+    });
+  });
+
   describe("maintainer label trust boundary", () => {
     test("rejects when the PR lacks review-smoke-approved and never exports an event or leaks secrets", () => {
       const envInfo = createSmokeEnv({ trustLabelPresent: false });
