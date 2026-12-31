@@ -164,24 +164,28 @@ describe("manual PR review and review:true smoke workflows", () => {
     // Preflight restricts head/base full_name to GITHUB_REPOSITORY; allow_fork_prs
     // avoids fork-refused when this repo is itself a fork (repo-level fork=true).
     expect(String(reviewStep.with.allow_fork_prs)).toBe("true");
-    // Job-level env cannot use the runner context (dispatch returns HTTP 422).
-    // Job env sets only GITHUB_EVENT_NAME; preflight exports GITHUB_EVENT_PATH
-    // via GITHUB_ENV after writing the event file.
-    expect(job.env.GITHUB_EVENT_NAME).toBe("issue_comment");
+    // Job-level env cannot use the runner context (dispatch returns HTTP 422),
+    // and GitHub's ScriptHandler overwrites GITHUB_EVENT_* from github.event_*
+    // after applying step env. Preflight exports REVIEW_EVENT_NAME and
+    // REVIEW_EVENT_PATH via GITHUB_ENV instead (not in GitHubContext allowlist).
+    expect(job.env.GITHUB_EVENT_NAME).toBeUndefined();
     expect(job.env.GITHUB_EVENT_PATH).toBeUndefined();
     for (const entry of Object.values(
       workflow.jobs as Record<string, Record<string, any>>,
     )) {
       expect(JSON.stringify(entry.env ?? {})).not.toMatch(/\brunner\s*\./);
     }
-    expect(
-      findStep(
-        job.steps,
-        "Validate dispatch, secrets, and target PR; write event payload",
-      ).run,
-    ).toContain("GITHUB_ENV");
+    const preflightRun = findStep(
+      job.steps,
+      "Validate dispatch, secrets, and target PR; write event payload",
+    ).run as string;
+    expect(preflightRun).toContain("GITHUB_ENV");
+    expect(preflightRun).toContain("REVIEW_EVENT_NAME");
+    expect(preflightRun).toContain("REVIEW_EVENT_PATH");
     expect(reviewStep.env?.GITHUB_EVENT_NAME).toBeUndefined();
     expect(reviewStep.env?.GITHUB_EVENT_PATH).toBeUndefined();
+    expect(reviewStep.env?.REVIEW_EVENT_NAME).toBeUndefined();
+    expect(reviewStep.env?.REVIEW_EVENT_PATH).toBeUndefined();
     expect(reviewStep.with.claude_args).toContain("--permission-mode auto");
     expect(reviewStep.with.claude_args).toContain("--disallowedTools");
     expect(reviewStep.with.claude_args).toContain(

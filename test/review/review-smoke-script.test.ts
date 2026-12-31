@@ -454,7 +454,7 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
     );
   });
 
-  test("preflight exports the written event path to subsequent steps via a single GITHUB_ENV line", () => {
+  test("preflight exports REVIEW_EVENT_NAME and REVIEW_EVENT_PATH via GITHUB_ENV (not runner-overwritten GITHUB_EVENT_*)", () => {
     const envInfo = createSmokeEnv();
     const result = runPreflight(envInfo);
     expect(
@@ -468,24 +468,175 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
       "@claude review",
     );
 
-    // Exact single-line GITHUB_ENV entry: path only, never event contents/secrets.
+    // Exact GITHUB_ENV entries: name and path only, never event contents/secrets.
     const githubEnvText = readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8");
-    expect(githubEnvText).toBe(`GITHUB_EVENT_PATH=${eventPath}\n`);
+    expect(githubEnvText).toBe(
+      `REVIEW_EVENT_NAME=issue_comment\nREVIEW_EVENT_PATH=${eventPath}\n`,
+    );
 
-    // Subsequent composite steps see this env (from GITHUB_ENV) plus job env.
-    const subsequentJobAndGithubEnv: Record<string, string> = {
-      GITHUB_EVENT_NAME: "issue_comment",
-    };
+    const subsequentJobAndGithubEnv: Record<string, string> = {};
     for (const line of githubEnvText.trimEnd().split("\n")) {
       const idx = line.indexOf("=");
       subsequentJobAndGithubEnv[line.slice(0, idx)] = line.slice(idx + 1);
     }
-    expect(subsequentJobAndGithubEnv.GITHUB_EVENT_NAME).toBe("issue_comment");
-    expect(subsequentJobAndGithubEnv.GITHUB_EVENT_PATH).toBe(eventPath);
-    expect(existsSync(subsequentJobAndGithubEnv.GITHUB_EVENT_PATH!)).toBe(true);
+    expect(subsequentJobAndGithubEnv.REVIEW_EVENT_NAME).toBe("issue_comment");
+    expect(subsequentJobAndGithubEnv.REVIEW_EVENT_PATH).toBe(eventPath);
+    expect(existsSync(subsequentJobAndGithubEnv.REVIEW_EVENT_PATH!)).toBe(true);
     expect(result.stdout + result.stderr).not.toContain(
-      subsequentJobAndGithubEnv.GITHUB_EVENT_PATH!,
+      subsequentJobAndGithubEnv.REVIEW_EVENT_PATH!,
     );
+  });
+
+  test("preflight JSON drives real readEvent and runPrepareReview to run-full under ScriptHandler GITHUB_* override", async () => {
+    const envInfo = createSmokeEnv();
+    const preflight = runPreflight(envInfo);
+    expect(preflight.exitCode).toBe(0);
+
+    const eventPath = join(envInfo.runnerTemp, "review-smoke-event.json");
+    // Mirror GitHub runner's WriteWebhookPayload: default GITHUB_EVENT_PATH file
+    // holds the real workflow_dispatch webhook payload (no action/issue field).
+    const defaultEventPath = join(
+      envInfo.runnerTemp,
+      "_github_workflow",
+      "event.json",
+    );
+    mkdirSync(join(envInfo.runnerTemp, "_github_workflow"), {
+      recursive: true,
+    });
+    writeFileSync(
+      defaultEventPath,
+      JSON.stringify({
+        inputs: { pr_number: PR_NUMBER },
+        repository: JSON.parse(
+          readFileSync(join(envInfo.fixtures, "repo.json"), "utf8"),
+        ),
+        sender: { login: "octocat", type: "User" },
+      }),
+    );
+
+    // Simulate ScriptHandler for Prepare Claude review (actions/runner v2.338.2):
+    // 1. Merge global/job env plus preflight's GITHUB_ENV file.
+    // 2. Apply composite embedded step env map (${{ env.X }} against env context).
+    // 3. Apply IEnvironmentContextData overrides (GitHubContext yields
+    //    GITHUB_EVENT_NAME/GITHUB_EVENT_PATH from github.event_name/event_path,
+    //    ignoring step env overrides; see ScriptHandler.cs:290-300).
+    const globalEnv: Record<string, string> = {
+      ...envInfo.baseEnv,
+      PATH: `${envInfo.binDir}:${process.env.PATH ?? ""}`,
+      HOME: envInfo.dir,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_EVENT_PATH: defaultEventPath,
+    };
+    for (const line of readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8").split(
+      "\n",
+    )) {
+      if (!line) continue;
+      const idx = line.indexOf("=");
+      globalEnv[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+
+    const actionYaml = YAML.parse(
+      readFileSync(join(root, "action.yml"), "utf8"),
+    ) as Record<string, any>;
+    const prepareStep = actionYaml.runs.steps.find(
+      (step: Record<string, any>) => step.name === "Prepare Claude review",
+    );
+    const inputs: Record<string, string> = {
+      review_mode: "observe",
+      allow_fork_prs: "true",
+      trigger_phrase: "@claude",
+      ...Object.fromEntries(
+        Object.entries(actionYaml.inputs as Record<string, any>).map(
+          ([key, def]) => [key, String(def?.default ?? "")],
+        ),
+      ),
+    };
+    inputs.review_mode = "observe";
+    inputs.allow_fork_prs = "true";
+    inputs.trigger_phrase = "@claude";
+
+    const stepEnv: Record<string, string> = { ...globalEnv };
+    for (const [key, rawValue] of Object.entries(
+      (prepareStep.env ?? {}) as Record<string, string>,
+    )) {
+      const expr = String(rawValue);
+      const envMatch = expr.match(/^\$\{\{ env\.([A-Z_]+) \}\}$/);
+      const inputMatch = expr.match(/^\$\{\{ inputs\.([a-z_]+) \}\}$/);
+      if (envMatch) {
+        stepEnv[key] = globalEnv[envMatch[1]!] ?? "";
+      } else if (inputMatch) {
+        stepEnv[key] = inputs[inputMatch[1]!] ?? "";
+      } else {
+        stepEnv[key] = expr;
+      }
+    }
+    stepEnv.GITHUB_TOKEN = GH_TOKEN_PLACEHOLDER;
+    stepEnv.REVIEW_STATE_DIR = join(envInfo.dir, "review-state");
+    // ScriptHandler.cs:290-300 runtime context env override (after step env).
+    stepEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+    stepEnv.GITHUB_EVENT_PATH = defaultEventPath;
+
+    // Fake `bun` shim on PATH runs a driver through real readEvent and
+    // runPrepareReview with in-memory ports (no real GitHub API calls).
+    const driverPath = join(envInfo.dir, "driver.ts");
+    const driverOut = join(envInfo.dir, "driver-out.json");
+    writeFileSync(
+      driverPath,
+      `
+import { readFileSync, writeFileSync } from "node:fs";
+import { readEvent } from ${JSON.stringify(join(root, "src/entrypoints/review-prepare.ts"))};
+import { runPrepareReview } from ${JSON.stringify(join(root, "src/review/prepare-review.ts"))};
+import { InMemoryGitHubPort, InMemoryGitPort, MemoryStateStore } from ${JSON.stringify(join(root, "test/review/fakes.ts"))};
+
+const event = await readEvent();
+const github = new InMemoryGitHubPort();
+if (github.pr) github.pr = { ...github.pr, number: ${Number(PR_NUMBER)} };
+const result = await runPrepareReview({
+  github,
+  git: new InMemoryGitPort(),
+  store: new MemoryStateStore(),
+  env: process.env,
+  event,
+  log: (message) => console.log(message),
+});
+const payload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+writeFileSync(process.env.DRIVER_OUT, JSON.stringify({
+  eventName: event.name,
+  eventAction: event.action,
+  payloadAction: payload.action,
+  eventPath: process.env.GITHUB_EVENT_PATH,
+  stdoutShouldRun: result.outputs.should_run,
+}));
+`,
+    );
+    writeFileSync(
+      join(envInfo.binDir, "bun"),
+      `#!/usr/bin/env bash\nset -euo pipefail\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(driverPath)}\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(join(envInfo.binDir, "bun"), 0o755);
+    stepEnv.PATH = `${envInfo.binDir}:${process.env.PATH ?? ""}`;
+    stepEnv.GITHUB_ACTION_PATH = root;
+    stepEnv.DRIVER_OUT = driverOut;
+
+    const prepareRun = runScript(String(prepareStep.run), stepEnv, envInfo.dir);
+    expect(
+      prepareRun.exitCode,
+      `stdout:\n${prepareRun.stdout}\nstderr:\n${prepareRun.stderr}`,
+    ).toBe(0);
+    expect(existsSync(driverOut)).toBe(true);
+    const driverResult = JSON.parse(readFileSync(driverOut, "utf8"));
+    expect(
+      prepareRun.stdout + prepareRun.stderr,
+      `driver saw ${JSON.stringify(driverResult)}`,
+    ).toContain("reason=run-full");
+    expect(driverResult).toMatchObject({
+      eventName: "issue_comment",
+      eventAction: "created",
+      payloadAction: "created",
+      eventPath,
+      stdoutShouldRun: "true",
+    });
   });
 
   test("preflight rejects a cross-repository head repo even when head.repo.fork is false", () => {

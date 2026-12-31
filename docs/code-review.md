@@ -343,6 +343,26 @@ check: a skipped job can stay pending or not report success, while a
 job-internal skip reports success. Both example workflows trigger on the
 event types below and let the action decide.
 
+### Synthetic event overrides (review smoke)
+
+For GitHub-hosted `run:` steps, the runner's `ScriptHandler` overwrites
+`GITHUB_EVENT_NAME` and `GITHUB_EVENT_PATH` from `github.event_name` and
+`github.event_path` after step `env` is applied (and after the `env:` log block
+is printed). Setting `GITHUB_EVENT_*` via job `env`, step `env`, or `GITHUB_ENV`
+therefore does not change what a bash step's `process.env` or `@actions/github`
+context sees.
+
+`review-smoke.yml` (a `workflow_dispatch` job) writes a synthetic
+`issue_comment` payload (`action: "created"`, body `@claude review`) and exports
+`REVIEW_EVENT_NAME` and `REVIEW_EVENT_PATH` via `$GITHUB_ENV`. Root `action.yml`
+forwards `REVIEW_EVENT_NAME`/`REVIEW_EVENT_PATH` into `Prepare Claude review` and
+`Run Claude Code Action` and conditionally exports them as `GITHUB_EVENT_*`
+inside each bash script before `exec bun`. Callers that do not set
+`REVIEW_EVENT_*` keep the runner's normal event unchanged. Gate rules are not
+relaxed: `created`, `issue.pull_request`, and command permission checks still
+apply, and prepare logs `Review gate input: event=<name> action=<action>` (never
+payload contents or secrets).
+
 ### `pull_request` events
 
 The supported actions are `opened`, `ready_for_review`, `reopened`, and

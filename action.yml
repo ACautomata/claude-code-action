@@ -360,10 +360,11 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github_token || github.token }}
-        # Pass the event seen by the caller's composite step env (e.g. synthetic
-        # smoke events), defaulting to the job's GITHUB_EVENT_* for normal runs.
-        GITHUB_EVENT_NAME: ${{ env.GITHUB_EVENT_NAME }}
-        GITHUB_EVENT_PATH: ${{ env.GITHUB_EVENT_PATH }}
+        # Optional synthetic event override (e.g. review-smoke). The runner's
+        # ScriptHandler overwrites GITHUB_EVENT_* from github.event_* after step
+        # env, so pass custom variables and restore GITHUB_* inside bash.
+        REVIEW_EVENT_NAME: ${{ env.REVIEW_EVENT_NAME }}
+        REVIEW_EVENT_PATH: ${{ env.REVIEW_EVENT_PATH }}
         REVIEW_MODE: ${{ inputs.review_mode }}
         REVIEW_MAX_ROUNDS: ${{ inputs.review_max_rounds }}
         REVIEW_MAX_NITS: ${{ inputs.review_max_nits }}
@@ -380,6 +381,12 @@ runs:
         REVIEW_STATE_DIR: ${{ runner.temp }}/claude-review
         BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
       run: |
+        if [ -n "${REVIEW_EVENT_NAME:-}" ]; then
+          export GITHUB_EVENT_NAME="$REVIEW_EVENT_NAME"
+        fi
+        if [ -n "${REVIEW_EVENT_PATH:-}" ]; then
+          export GITHUB_EVENT_PATH="$REVIEW_EVENT_PATH"
+        fi
         exec bun --no-env-file \
           --config="${GITHUB_ACTION_PATH}/bunfig.toml" \
           --tsconfig-override="${GITHUB_ACTION_PATH}/tsconfig.json" \
@@ -416,6 +423,14 @@ runs:
           export ACTION_START_DIRECTORY="$PWD"
           start_options=(--cwd="$GITHUB_ACTION_PATH")
         fi
+        # ScriptHandler resets GITHUB_EVENT_* from github.event_* before bash runs;
+        # restore optional synthetic event overrides for run.ts and @actions/github.
+        if [ -n "${REVIEW_EVENT_NAME:-}" ]; then
+          export GITHUB_EVENT_NAME="$REVIEW_EVENT_NAME"
+        fi
+        if [ -n "${REVIEW_EVENT_PATH:-}" ]; then
+          export GITHUB_EVENT_PATH="$REVIEW_EVENT_PATH"
+        fi
         exec bun "${start_options[@]}" --no-env-file \
           --config="${GITHUB_ACTION_PATH}/bunfig.toml" \
           --tsconfig-override="${GITHUB_ACTION_PATH}/tsconfig.json" \
@@ -443,8 +458,10 @@ runs:
         CLAUDE_CODE_SCRIPT_CAPS: ${{ env.CLAUDE_CODE_SCRIPT_CAPS || '' }}
         INCLUDE_COMMENTS_BY_ACTOR: ${{ inputs.include_comments_by_actor }}
         EXCLUDE_COMMENTS_BY_ACTOR: ${{ inputs.exclude_comments_by_actor }}
-        GITHUB_EVENT_NAME: ${{ env.GITHUB_EVENT_NAME }}
-        GITHUB_EVENT_PATH: ${{ env.GITHUB_EVENT_PATH }}
+        # Optional synthetic event override; restored to GITHUB_* in bash below
+        # because the runner's ScriptHandler overrides GITHUB_EVENT_* from github.
+        REVIEW_EVENT_NAME: ${{ env.REVIEW_EVENT_NAME }}
+        REVIEW_EVENT_PATH: ${{ env.REVIEW_EVENT_PATH }}
         GITHUB_RUN_ID: ${{ github.run_id }}
         USE_STICKY_COMMENT: ${{ inputs.review == 'true' && 'false' || inputs.use_sticky_comment }}
         CLASSIFY_INLINE_COMMENTS: ${{ inputs.review == 'true' && 'false' || inputs.classify_inline_comments }}

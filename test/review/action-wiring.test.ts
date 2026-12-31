@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { YAML } from "bun";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -351,101 +357,170 @@ describe("review action wiring", () => {
     expect(evalFallback(expr, {})).toBe("");
   });
 
-  test("explicitly maps GITHUB_EVENT_NAME and GITHUB_EVENT_PATH into prepare and run steps", () => {
+  test("maps REVIEW_EVENT_NAME and REVIEW_EVENT_PATH (not runner-clobbered GITHUB_EVENT_*) into prepare and run steps", () => {
     const prepare = stepByName("Prepare Claude review");
     const run = stepByName("Run Claude Code Action");
     for (const step of [prepare, run]) {
-      expect(step.env.GITHUB_EVENT_NAME).toBe("${{ env.GITHUB_EVENT_NAME }}");
-      expect(step.env.GITHUB_EVENT_PATH).toBe("${{ env.GITHUB_EVENT_PATH }}");
+      expect(step.env.REVIEW_EVENT_NAME).toBe("${{ env.REVIEW_EVENT_NAME }}");
+      expect(step.env.REVIEW_EVENT_PATH).toBe("${{ env.REVIEW_EVENT_PATH }}");
+      expect(step.env.GITHUB_EVENT_NAME).toBeUndefined();
+      expect(step.env.GITHUB_EVENT_PATH).toBeUndefined();
     }
   });
 
-  test("job-level composite env delivers smoke synthetic issue_comment event to prepare/run and keeps caller defaults otherwise", () => {
+  test("runner ScriptHandler GITHUB_* override still delivers synthetic smoke event to prepare/run child bun processes", () => {
     const workflow = YAML.parse(
       readFileSync(join(root, ".github/workflows/review-smoke.yml"), "utf8"),
     ) as Record<string, any>;
     const smokeJob = workflow.jobs["review-smoke"];
+    const preflightStep = smokeJob.steps.find((step: Record<string, any>) =>
+      String(step.name).startsWith("Validate dispatch, secrets, and target PR"),
+    )!;
     const smokeReviewStep = smokeJob.steps.find(
       (step: Record<string, any>) => step.uses === "./",
     )!;
-    expect(smokeReviewStep).toBeDefined();
+    expect(smokeReviewStep.env?.REVIEW_EVENT_NAME).toBeUndefined();
+    expect(smokeReviewStep.env?.REVIEW_EVENT_PATH).toBeUndefined();
+    expect(smokeJob.env.GITHUB_EVENT_NAME).toBeUndefined();
+    expect(smokeJob.env.GITHUB_EVENT_PATH).toBeUndefined();
+    expect(JSON.stringify(smokeJob.env)).not.toMatch(/\brunner\s*\./);
+    expect(preflightStep.run).not.toContain("${{");
 
-    const runnerTemp = "/runner/temp";
-    const resolveOuterExpr = (value: string): string =>
-      value.replace("${{ runner.temp }}", runnerTemp);
-
-    // Composite embedded steps evaluate `${{ env.X }}` against the outer
-    // step's merged environment (job/workflow env plus outer step env overrides).
-    const resolveCompositeEnv = (
-      innerEnvExpr: string,
+    // Build the embedded step's process env exactly like GitHub runner v2.338.2:
+    // merge caller env (job env + GITHUB_ENV file), evaluate embedded step env
+    // map, then apply ScriptHandler.cs:290-300 IEnvironmentContextData overrides
+    // (GitHubContext sets GITHUB_* from github.event_name / github.event_path and
+    // RunnerContext sets RUNNER_*; neither respects StepEnvironmentOverrides).
+    const runStepScriptWithRunnerOverrides = (
+      step: Record<string, any>,
       callerEnv: Record<string, string>,
-    ): string => {
-      const match = String(innerEnvExpr ?? "").match(
-        /^\$\{\{ env\.([A-Z_]+) \}\}$/,
-      );
-      if (!match) throw new Error(`unexpected env expression ${innerEnvExpr}`);
-      return callerEnv[match[1]!] ?? "";
+      githubContext: { event_name: string; event_path: string },
+      captureFile: string,
+    ): { status: number | null; stderr: string } => {
+      const dir = mkdtempSync(join(tmpdir(), "script-handler-sim-"));
+      try {
+        const binDir = join(dir, "bin");
+        mkdirSync(binDir, { recursive: true });
+        const fakeBun = join(binDir, "bun");
+        writeFileSync(
+          fakeBun,
+          `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n%s\\n' "\${GITHUB_EVENT_NAME-}" "\${GITHUB_EVENT_PATH-}" > "$CAPTURE_FILE"
+`,
+          { mode: 0o755 },
+        );
+        const env: Record<string, string> = {
+          ...callerEnv,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          GITHUB_ACTION_PATH: root,
+          CAPTURE_FILE: captureFile,
+        };
+        for (const [key, raw] of Object.entries(
+          (step.env ?? {}) as Record<string, string>,
+        )) {
+          const expr = String(raw);
+          const envMatch = expr.match(/^\$\{\{ env\.([A-Z_]+) \}\}$/);
+          const inputMatch = expr.match(/^\$\{\{ inputs\.([a-z_]+) \}\}$/);
+          if (envMatch) env[key] = env[envMatch[1]!] ?? "";
+          else if (inputMatch)
+            env[key] = callerEnv[`INPUT_${inputMatch[1]!.toUpperCase()}`] ?? "";
+        }
+        // ScriptHandler.cs:290-300 overrides applied AFTER step env is built.
+        env.GITHUB_EVENT_NAME = githubContext.event_name;
+        env.GITHUB_EVENT_PATH = githubContext.event_path;
+        env.RUNNER_TEMP = callerEnv.RUNNER_TEMP ?? dir;
+
+        const result = spawnSync(
+          "bash",
+          [
+            "--noprofile",
+            "--norc",
+            "-e",
+            "-o",
+            "pipefail",
+            "-c",
+            String(step.run),
+          ],
+          { env, cwd: dir, encoding: "utf8" },
+        );
+        return { status: result.status, stderr: result.stderr };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     };
 
     const prepare = stepByName("Prepare Claude review");
     const run = stepByName("Run Claude Code Action");
 
-    // Runner default event env, then job-level env (which enters the composite
-    // env context). Outer uses-step env must not carry event overrides.
-    const smokeCallerEnv: Record<string, string> = {
-      GITHUB_EVENT_NAME: "workflow_dispatch",
-      GITHUB_EVENT_PATH: `${runnerTemp}/workflow-dispatch.json`,
-      RUNNER_TEMP: runnerTemp,
-    };
-    for (const [key, value] of Object.entries(
-      (smokeJob.env ?? {}) as Record<string, string>,
-    )) {
-      smokeCallerEnv[key] = resolveOuterExpr(String(value));
-    }
-    expect(smokeJob.env.GITHUB_EVENT_NAME).toBe("issue_comment");
-    expect(smokeJob.env.GITHUB_EVENT_PATH).toBeUndefined();
-    expect(JSON.stringify(smokeJob.env)).not.toMatch(/\brunner\s*\./);
-    expect(smokeReviewStep.env?.GITHUB_EVENT_NAME).toBeUndefined();
-    expect(smokeReviewStep.env?.GITHUB_EVENT_PATH).toBeUndefined();
+    const runnerTemp = mkdtempSync(join(tmpdir(), "smoke-runner-temp-"));
+    try {
+      const syntheticEventPath = join(runnerTemp, "review-smoke-event.json");
+      writeFileSync(syntheticEventPath, JSON.stringify({ action: "created" }));
+      const defaultEventPath = join(
+        runnerTemp,
+        "_github_workflow",
+        "event.json",
+      );
+      mkdirSync(join(runnerTemp, "_github_workflow"), { recursive: true });
+      writeFileSync(defaultEventPath, JSON.stringify({ inputs: {} }));
 
-    const preflightStep = smokeJob.steps.find((step: Record<string, any>) =>
-      String(step.name).startsWith("Validate dispatch, secrets, and target PR"),
-    )!;
-    // Preflight exports GITHUB_EVENT_PATH via GITHUB_ENV for subsequent steps.
-    expect(preflightStep.run).toContain(
-      `'GITHUB_EVENT_PATH=%s\\n' "$RUNNER_TEMP/review-smoke-event.json" >> "$GITHUB_ENV"`,
-    );
-    const subsequentCallerEnv: Record<string, string> = {
-      ...smokeCallerEnv,
-      GITHUB_EVENT_PATH: `${runnerTemp}/review-smoke-event.json`,
-    };
-    expect(subsequentCallerEnv.GITHUB_EVENT_PATH).toBe(
-      `${runnerTemp}/review-smoke-event.json`,
-    );
-    expect(subsequentCallerEnv.GITHUB_EVENT_NAME).toBe("issue_comment");
+      // Simulate preflight GITHUB_ENV export lines for the smoke caller.
+      const smokeEnvFromGithubEnv: Record<string, string> =
+        preflightStep.run.includes("REVIEW_EVENT_NAME")
+          ? {
+              REVIEW_EVENT_NAME: "issue_comment",
+              REVIEW_EVENT_PATH: syntheticEventPath,
+            }
+          : {
+              // Current preflight exports GITHUB_EVENT_PATH instead; ScriptHandler
+              // ignores that because it re-imposes github.event_path afterwards.
+              GITHUB_EVENT_PATH: syntheticEventPath,
+            };
+      const smokeCallerEnv: Record<string, string> = {
+        RUNNER_TEMP: runnerTemp,
+        RUNNER_OS: "Linux",
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_EVENT_PATH: defaultEventPath,
+        INPUT_REVIEW_MODE: "observe",
+        ...smokeEnvFromGithubEnv,
+      };
 
-    for (const step of [prepare, run]) {
-      expect(
-        resolveCompositeEnv(step.env.GITHUB_EVENT_NAME, subsequentCallerEnv),
-      ).toBe("issue_comment");
-      expect(
-        resolveCompositeEnv(step.env.GITHUB_EVENT_PATH, subsequentCallerEnv),
-      ).toBe(`${runnerTemp}/review-smoke-event.json`);
-    }
+      for (const step of [prepare, run]) {
+        const captureFile = join(runnerTemp, `capture-${step.id}.txt`);
+        const res = runStepScriptWithRunnerOverrides(
+          step,
+          smokeCallerEnv,
+          { event_name: "workflow_dispatch", event_path: defaultEventPath },
+          captureFile,
+        );
+        expect(res.status, `step ${step.name} stderr:\n${res.stderr}`).toBe(0);
+        const lines = readFileSync(captureFile, "utf8").split("\n");
+        expect({ step: step.name, name: lines[0], path: lines[1] }).toEqual({
+          step: step.name,
+          name: "issue_comment",
+          path: syntheticEventPath,
+        });
+      }
 
-    // Ordinary callers that only set GITHUB_EVENT_* via default/job env keep
-    // their event rather than a hard-coded event name.
-    const defaultCallerEnv = {
-      GITHUB_EVENT_NAME: "pull_request_target",
-      GITHUB_EVENT_PATH: `${runnerTemp}/default-event.json`,
-    };
-    for (const step of [prepare, run]) {
-      expect(
-        resolveCompositeEnv(step.env.GITHUB_EVENT_NAME, defaultCallerEnv),
-      ).toBe("pull_request_target");
-      expect(
-        resolveCompositeEnv(step.env.GITHUB_EVENT_PATH, defaultCallerEnv),
-      ).toBe(`${runnerTemp}/default-event.json`);
+      // Ordinary pull_request caller without REVIEW_EVENT_* keeps its event.
+      for (const step of [prepare, run]) {
+        const captureFile = join(runnerTemp, `pr-capture-${step.id}.txt`);
+        const res = runStepScriptWithRunnerOverrides(
+          step,
+          { RUNNER_TEMP: runnerTemp, RUNNER_OS: "Linux" },
+          { event_name: "pull_request", event_path: defaultEventPath },
+          captureFile,
+        );
+        expect(res.status).toBe(0);
+        const lines = readFileSync(captureFile, "utf8").split("\n");
+        expect({ name: lines[0], path: lines[1] }).toEqual({
+          name: "pull_request",
+          path: defaultEventPath,
+        });
+      }
+    } finally {
+      rmSync(runnerTemp, { recursive: true, force: true });
     }
   });
 

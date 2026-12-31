@@ -81,9 +81,9 @@ jobs:
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
       API_TIMEOUT_MS: "3000000"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
-      # Job env cannot use runner context; preflight exports GITHUB_EVENT_PATH
-      # via GITHUB_ENV after writing the event file for composite steps below.
-      GITHUB_EVENT_NAME: issue_comment
+      # GitHub's ScriptHandler resets GITHUB_EVENT_* from the github context for
+      # run steps. Preflight exports REVIEW_EVENT_NAME and REVIEW_EVENT_PATH via
+      # GITHUB_ENV instead; composite steps forward them and restore GITHUB_*.
     steps:
       - name: Validate dispatch, secrets, and target PR; write event payload
         shell: bash
@@ -280,9 +280,10 @@ jobs:
                 html_url: $commentHtmlUrl
               }
             }' > "$RUNNER_TEMP/review-smoke-event.json"
-          # Export only the event file path (single line, never payload contents)
-          # into GITHUB_ENV for subsequent composite steps' env lookups.
-          printf 'GITHUB_EVENT_PATH=%s\n' "$RUNNER_TEMP/review-smoke-event.json" >> "$GITHUB_ENV"
+          # Export event name and path on single lines (never payload contents).
+          # Custom REVIEW_EVENT_* names are not overwritten by ScriptHandler.
+          printf 'REVIEW_EVENT_NAME=%s\n' "issue_comment" >> "$GITHUB_ENV"
+          printf 'REVIEW_EVENT_PATH=%s\n' "$RUNNER_TEMP/review-smoke-event.json" >> "$GITHUB_ENV"
           echo "Preflight OK: prepared @claude review event for same-repository PR #$PR_NUMBER (trusted dedicated test PR required: its head code runs with secrets) and recorded pre-run sticky baseline."
 
       - name: Checkout pull request head

@@ -8,7 +8,7 @@ import { asRecord, asString, asStringOrUndefined } from "../review/json";
 import type { ReviewEventInput } from "../review/prepare-review";
 import { runPrepareReview } from "../review/prepare-review";
 
-async function readEvent(): Promise<ReviewEventInput> {
+export async function readEvent(): Promise<ReviewEventInput> {
   const name = process.env.GITHUB_EVENT_NAME || "";
   let payload = asRecord({});
   const eventPath = process.env.GITHUB_EVENT_PATH;
