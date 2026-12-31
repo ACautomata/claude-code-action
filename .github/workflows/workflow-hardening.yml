@@ -21,3 +21,12 @@ jobs:
 
       - name: Check security settings of workflows that call Claude
         run: python3 .github/scripts/check_workflow_hardening.py
+
+      # claude_args and ANTHROPIC_MODEL env use vars.ANTHROPIC_MODEL, which the static
+      # YAML scan cannot evaluate; run the same auto-mode model predicate on its
+      # resolved repository variable value so an older claude-* model cannot pass.
+      - name: Check resolved ANTHROPIC_MODEL supports auto mode
+        env:
+          RESOLVED_ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+        run: |
+          python3 .github/scripts/check_workflow_hardening.py --resolved-model "$RESOLVED_ANTHROPIC_MODEL"

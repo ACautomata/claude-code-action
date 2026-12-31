@@ -43,11 +43,6 @@ const VARS_MODEL_ENV: Record<string, string> = {
   CLAUDE_CODE_AUTO_MODE_MODEL: "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
 };
 
-const VARS_MODEL_ENV_WITHOUT_HAIKU_SONNET_OPUS: Record<string, string> = {
-  CLAUDE_CODE_AUTO_MODE_MODEL: "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
-  ANTHROPIC_DEFAULT_FABLE_MODEL: "${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}",
-};
-
 const CONDITIONAL_MODEL_LINE =
   "${{ vars.ANTHROPIC_MODEL != '' && format('--model \"{0}\"', vars.ANTHROPIC_MODEL) || '' }}";
 
@@ -237,7 +232,7 @@ describe("checked-in workflow model configuration", () => {
       }
 
       if (target.kind === "external") {
-        test("configures classifier via settings env and main model via one conditional --model line", () => {
+        test("configures classifier and model routing via job env and main model via one conditional --model line", () => {
           const stepsForJob = (
             (workflow.jobs as Record<string, Entry>)[target.jobId]!
               .steps as Entry[]
@@ -246,18 +241,18 @@ describe("checked-in workflow model configuration", () => {
           const step = stepsForJob[0]!;
           const job = (workflow.jobs as Record<string, Entry>)[target.jobId]!;
 
-          // No second source for the classifier or Fable override in job env.
-          expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
-          expect(job.env.ANTHROPIC_MODEL).toBeUndefined();
-          expect(job.env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBeUndefined();
-
-          const settings = JSON.parse(String(step.with.settings)) as Entry;
-          expect(settings.env).toMatchObject(
-            VARS_MODEL_ENV_WITHOUT_HAIKU_SONNET_OPUS,
-          );
-          expect(String(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)).toBe(
+          // External composite steps inherit job env for keys upstream does not
+          // override in its step env (ANTHROPIC_DEFAULT_FABLE_MODEL,
+          // CLAUDE_CODE_AUTO_MODE_MODEL, CLAUDE_CODE_AUTO_COMPACT_WINDOW are not
+          // in upstream's env block). Keep a single source per role.
+          for (const [key, expr] of Object.entries(VARS_MODEL_ENV)) {
+            expect(job.env[key], `job.env.${key}`).toBe(expr);
+          }
+          expect(String(job.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)).toBe(
             "512000",
           );
+          expect(job.env.ANTHROPIC_MODEL).toBeUndefined();
+          expect(step.with.settings).toBeUndefined();
 
           const args = String(step.with.claude_args);
           const matchingLines = args
@@ -335,23 +330,52 @@ describe("checked-in workflow model configuration", () => {
     });
   }
 
-  test("claude-review keeps the temporary client-side GLM classifier switch in reachable settings env", () => {
-    const workflow = parseYaml(".github/workflows/claude-review.yml");
-    const job = workflow.jobs.review;
-    const step = (job.steps as Entry[]).find(
-      (entry) => entry.uses === "anthropics/claude-code-action@v1",
-    )!;
-    const settings = JSON.parse(String(step.with.settings)) as Entry;
-    expect(settings.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBe("0");
-    expect(job.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined();
-    expect(readText(".github/workflows/claude-review.yml")).toContain(
-      "2027-02-16",
-    );
-  });
+  test.each([
+    [".github/workflows/claude-review.yml", "review"],
+    [".github/workflows/review-smoke.yml", "review-smoke"],
+  ])(
+    "%s keeps the temporary client-side GLM classifier switch in job env with expiry and issue #38",
+    (workflowPath, jobId) => {
+      const workflow = parseYaml(workflowPath);
+      const job = (workflow.jobs as Record<string, Entry>)[jobId]!;
+      expect(String(job.env.CLAUDE_CODE_AUTO_MODE_SERVER)).toBe("0");
+      expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe(
+        "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
+      );
+      expect(job.env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(
+        "${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}",
+      );
+      const text = readText(workflowPath);
+      expect(text).toContain("2027-02-16");
+      expect(text).toContain(
+        "https://github.com/ACautomata/claude-code-action/issues/38",
+      );
+    },
+  );
 });
 
+// Maintainer note (this repository's CI model variables; kept out of the
+// user-facing docs/configuration.md and docs/code-review.md):
+// - vars.ANTHROPIC_MODEL: rendered as the single conditional --model line in
+//   claude-review.yml, claude.yml, issue-triage.yml, and review-smoke.yml;
+//   test-*.yml base-action workflows set workflow env ANTHROPIC_MODEL to
+//   "${{ vars.ANTHROPIC_MODEL || 'opus' }}" (no --model in their claude_args).
+// - vars.CLAUDE_CODE_AUTO_MODE_MODEL and vars.ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL:
+//   job/workflow env "${{ vars.* }}" on all model workflows above; local ./ and
+//   ./base-action also forward them via action.yml env blocks, and external
+//   composite steps inherit job env for keys upstream's step env does not list.
+// - CLAUDE_CODE_AUTO_MODE_SERVER: "0" (client classifier) lives in job env of
+//   claude-review.yml and review-smoke.yml and workflow env of test-*.yml;
+//   CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000" lives in job/workflow env of all
+//   of those plus claude.yml and issue-triage.yml.
+// - claude-review.yml runs external @v1 /review-pr with --disallowedTools WebSearch
+//   and --max-turns 60 (unchecked WebSearch previously caused auto_mode_unchecked
+//   loops). All jobs keep --permission-mode auto and ubuntu-24.04-firewall.
+
 describe("workflow hardening script with model variables", () => {
-  test("passes check_workflow_hardening.py", () => {
+  const MIN_CHECKED_JOBS = 18;
+
+  function runHardeningScript(extraArgs: string[] = []) {
     const dir = mkdtempSync(join(tmpdir(), "model-hardening-"));
     try {
       const yqPath = join(dir, "yq");
@@ -365,9 +389,12 @@ exec "${process.execPath}" -e 'const fs = require("node:fs"); process.stdout.wri
         { mode: 0o755 },
       );
       chmodSync(yqPath, 0o755);
-      const result = spawnSync(
+      return spawnSync(
         "python3",
-        [join(root, ".github/scripts/check_workflow_hardening.py")],
+        [
+          join(root, ".github/scripts/check_workflow_hardening.py"),
+          ...extraArgs,
+        ],
         {
           cwd: root,
           env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ""}` },
@@ -375,10 +402,119 @@ exec "${process.execPath}" -e 'const fs = require("node:fs"); process.stdout.wri
           timeout: 60_000,
         },
       );
-      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-      expect(result.stdout).toContain("OK:");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  test("passes check_workflow_hardening.py having actually scanned the expected Claude jobs", () => {
+    const result = runHardeningScript();
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout).not.toContain("OK: no workflow job calls Claude");
+    const match = result.stdout.match(
+      /OK: checked (\d+) job\(s\) that call Claude and found no problems\./,
+    );
+    expect(match).not.toBeNull();
+    expect(Number(match![1])).toBeGreaterThanOrEqual(MIN_CHECKED_JOBS);
+  }, 30_000);
+
+  test("rejects resolved repository variable models that predate auto mode even alongside good models", () => {
+    const oldModels = [
+      "claude-sonnet-4-5",
+      "claude-opus-4-5",
+      "claude-haiku-4-5",
+      "haiku",
+      "claude-3-5-sonnet-latest",
+    ];
+    const result = runHardeningScript([
+      "--resolved-model",
+      "glm-5.4[1m]",
+      ...oldModels.flatMap((model) => ["--resolved-model", model]),
+    ]);
+    expect(result.status).toBe(1);
+    const output = result.stdout + result.stderr;
+    for (const model of oldModels) {
+      expect(output).toContain(model);
+    }
+    expect(output).toContain("::error::");
+    expect(output).toContain("claude-opus-4-6");
+  }, 30_000);
+
+  test("accepts current claude models, gateway model IDs, and an empty (unset) model variable", () => {
+    const okModels = [
+      "claude-opus-4-6",
+      "claude-opus-5[1m]",
+      "glm-5.4[1m]",
+      "glm-4.7",
+      "",
+    ];
+    const result = runHardeningScript(
+      okModels.flatMap((model) => ["--resolved-model", model]),
+    );
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout + result.stderr).not.toContain("::error::");
+    expect(result.stdout).toMatch(/OK: checked \d+ job\(s\)/);
+  }, 30_000);
+
+  test("workflow-hardening.yml runs the script on the resolved ANTHROPIC_MODEL variable via env", () => {
+    const workflow = parseYaml(".github/workflows/workflow-hardening.yml");
+    const job = workflow.jobs["workflow-hardening"];
+    const steps = job.steps as Entry[];
+    // The original static workflow check step is unchanged.
+    expect(
+      steps.some((s) =>
+        String(s.run ?? "")
+          .trim()
+          .includes("python3 .github/scripts/check_workflow_hardening.py"),
+      ),
+    ).toBe(true);
+    const resolvedStep = steps.find(
+      (s) =>
+        String(s.run ?? "").includes("--resolved-model") &&
+        s.env?.RESOLVED_ANTHROPIC_MODEL === "${{ vars.ANTHROPIC_MODEL }}",
+    );
+    expect(resolvedStep).toBeDefined();
+    // Value passed as quoted shell variable, never interpolated into run text.
+    expect(String(resolvedStep!.run)).not.toContain("${{ vars.ANTHROPIC_MODEL");
+    expect(String(resolvedStep!.run)).toContain('"$RESOLVED_ANTHROPIC_MODEL"');
+  });
+
+  test("user-facing docs state job env inheritance and avoid unverified or repo-only claims", () => {
+    const doc = readText("docs/configuration.md");
+    const start = doc.indexOf(
+      "### Workflow model variables and composite action `env`",
+    );
+    expect(start).toBeGreaterThanOrEqual(0);
+    const rest = doc.slice(start);
+    const end = rest.indexOf("\n## ");
+    const section = end > 0 ? rest.slice(0, end) : rest;
+
+    expect(section).not.toContain("the officially documented way");
+    expect(section).not.toContain("do not rely on job `env`");
+    expect(section).not.toContain("CLAUDE_CODE_AUTO_MODE_MODEL` model");
+    expect(section).not.toMatch(
+      /CLAUDE_CODE_AUTO_MODE_MODEL[^\n]*Empty value is treated as unset/,
+    );
+    // Repository-specific CI details live with maintainers, not downstream docs.
+    for (const repoOnly of [
+      "claude-review.yml",
+      "review-smoke.yml",
+      "issue-triage.yml",
+      "ubuntu-24.04-firewall",
+      ".github/egress-firewall.yaml",
+      "check_workflow_hardening.py",
+    ]) {
+      expect(section).not.toContain(repoOnly);
+    }
+    expect(section).toContain("job `env`");
+    expect(section).toContain("toJSON(");
+
+    const codeReviewDoc = readText("docs/code-review.md");
+    expect(codeReviewDoc).not.toContain(
+      "so it reaches the CLI), and via job `env`",
+    );
+    expect(codeReviewDoc).not.toContain(
+      "#workflow-model-variables-and-composite-action-env",
+    );
   });
 });

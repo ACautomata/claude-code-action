@@ -46,22 +46,24 @@ describe("manual PR review and review:true smoke workflows", () => {
       "github.event.pull_request.head.repo.full_name == github.repository",
     );
     // Temporary GLM compatibility: client-side auto-mode classifier configured
-    // through reachable settings env (external composite manifests do not forward
-    // CLAUDE_CODE_AUTO_MODE_MODEL / CLAUDE_CODE_AUTO_MODE_SERVER from job env),
-    // while keeping explicit --permission-mode auto.
-    expect(job.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined();
-    expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+    // in job env, which external composite steps inherit for keys upstream's
+    // step env does not override, while keeping explicit --permission-mode auto.
+    expect(String(job.env.CLAUDE_CODE_AUTO_MODE_SERVER)).toBe("0");
+    expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe(
+      "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
+    );
+    expect(job.env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(
+      "${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}",
+    );
     const claudeStepForSettings = job.steps.find(
       (step: Record<string, any>) =>
         step.uses === "anthropics/claude-code-action@v1",
     );
-    const settings = JSON.parse(claudeStepForSettings.with.settings);
-    expect(settings.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBe("0");
-    expect(settings.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe(
-      "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
-    );
-    expect(settings.permissions?.defaultMode).toBeUndefined();
+    expect(claudeStepForSettings.with.settings).toBeUndefined();
     expect(text).toContain("2027-02-16");
+    expect(text).toContain(
+      "https://github.com/ACautomata/claude-code-action/issues/38",
+    );
 
     const preflight = findStep(
       job.steps,

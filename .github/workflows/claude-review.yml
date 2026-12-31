@@ -36,17 +36,23 @@ jobs:
       # Temporary GLM compatibility: the GLM gateway does not return server-side
       # auto-mode safeguard verdicts (which makes auto mode fail with
       # auto_mode_unchecked), so route safety review to the client-side classifier
-      # configured in settings.env (CLAUDE_CODE_AUTO_MODE_SERVER: "0"). This switch
-      # expires officially after 2027-02-16; long term, either the gateway must
-      # support server safeguard verdicts or this workflow must rely on minimal
-      # pre-approved rules (allowedTools / permissions.allow) for trusted steps.
-      # `--permission-mode auto` in claude_args below stays unchanged.
-      # Model routing overrides; unset variables pass "" which Claude Code treats as unset.
-      # Classifier model, Fable routing, and auto-mode switches live in settings.env below
-      # because external composite steps do not forward them from job env.
+      # with CLAUDE_CODE_AUTO_MODE_SERVER: "0". This switch expires officially after
+      # 2027-02-16; tracked in
+      # https://github.com/ACautomata/claude-code-action/issues/38. Long term,
+      # either the gateway must support server safeguard verdicts or this workflow
+      # must rely on minimal pre-approved rules (allowedTools / permissions.allow)
+      # for trusted steps. `--permission-mode auto` below stays unchanged.
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
+      # Model routing overrides from repository variables. External composite
+      # steps inherit job env for keys upstream's step env does not list, and
+      # upstream forwards ANTHROPIC_DEFAULT_* from env. ANTHROPIC_DEFAULT_* empty
+      # values are treated as unset by Claude Code.
       ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.ANTHROPIC_DEFAULT_OPUS_MODEL }}
       ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.ANTHROPIC_DEFAULT_SONNET_MODEL }}
       ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.ANTHROPIC_DEFAULT_HAIKU_MODEL }}
+      ANTHROPIC_DEFAULT_FABLE_MODEL: ${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}
+      CLAUDE_CODE_AUTO_MODE_MODEL: ${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}
       API_TIMEOUT_MS: "3000000"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
     steps:
@@ -109,19 +115,6 @@ jobs:
           # Authenticate with the repository's static API key instead of workload identity federation
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
-
-          # Claude Code applies settings env to its process environment. Configure the
-          # client classifier here rather than in job env so it reaches the CLI.
-          # Empty CLAUDE_CODE_AUTO_MODE_MODEL uses Claude Code's default classifier.
-          settings: |
-            {
-              "env": {
-                "CLAUDE_CODE_AUTO_MODE_MODEL": "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
-                "ANTHROPIC_DEFAULT_FABLE_MODEL": "${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}",
-                "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
-                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "512000"
-              }
-            }
 
           prompt: "/review-pr REPO: ${{ github.repository }} PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}"
           # --permission-mode auto: a tool call that needs permission and is outside --allowedTools

@@ -76,7 +76,13 @@ jobs:
       ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.ANTHROPIC_DEFAULT_SONNET_MODEL }}
       ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.ANTHROPIC_DEFAULT_HAIKU_MODEL }}
       CLAUDE_CODE_AUTO_MODE_MODEL: ${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}
-      # Client-side auto-mode classifier: GLM gateway lacks server safeguard verdicts.
+      # Temporary client-side auto-mode classifier switch: the GLM gateway lacks
+      # server-side safeguard verdicts. This switch expires officially after
+      # 2027-02-16; tracked in
+      # https://github.com/ACautomata/claude-code-action/issues/38. Long term,
+      # either the gateway must support server safeguard verdicts or this
+      # workflow must rely on minimal pre-approved rules (allowedTools /
+      # permissions.allow). `--permission-mode auto` below stays unchanged.
       CLAUDE_CODE_AUTO_MODE_SERVER: "0"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
       API_TIMEOUT_MS: "3000000"
