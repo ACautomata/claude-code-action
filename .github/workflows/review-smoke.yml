@@ -7,8 +7,14 @@
 #      label to that PR: preflight verifies both that the label is currently on
 #      the PR and that the actor of its latest `labeled` event has admin or
 #      maintain permission in this repository. If a maintainer removes and
-#      re-applies the label, only the latest labeled actor counts. Keep the label
-#      on the target PR and keep the PR open while the run executes.
+#      re-applies the label, only the latest labeled actor counts.
+#      Label approval is bound to the expected head commit: preflight requires the
+#      latest `labeled` event's GitHub timestamp (`created_at`) to be strictly later
+#      than the expected head commit's GitHub committer timestamp. An ordinary
+#      push therefore requires a maintainer/admin to remove and re-apply
+#      `review-smoke-approved` afterwards (only normal push-invalidation semantics,
+#      not protection against forged git commit timestamps). Keep the label on the
+#      target PR and keep the PR open while the run executes.
 #      Trust boundary: this workflow checks out the exact immutable commit SHA
 #      passed in `expected_head_sha` (which must equal the PR's current head SHA
 #      at preflight and the checked-out `git rev-parse HEAD` afterwards) and
@@ -203,6 +209,11 @@ jobs:
               | .[] | select(.event == "labeled" and (.label.name? == $label)) ]
             | .[-1].actor.login // ""
           ' <<<"$label_events_json" 2>/dev/null || true)
+          label_created_at=$(jq -r --arg label "$trust_label" '
+            [ (if type == "array" then (map(select(type == "array")) | if length > 0 then add else . end) else [] end)
+              | .[] | select(.event == "labeled" and (.label.name? == $label)) ]
+            | (.[-1].created_at? // "") | if type == "string" then . else "" end
+          ' <<<"$label_events_json" 2>/dev/null || true)
           if [ -z "$label_actor" ] || ! [[ "$label_actor" =~ ^[A-Za-z0-9](-?[A-Za-z0-9])*$ ]]; then
             echo "::error::Label '$trust_label' on trusted dedicated test PR #$PR_NUMBER has no valid latest labeled actor; refusing label presence alone."
             exit 1
@@ -228,6 +239,40 @@ jobs:
               exit 1
               ;;
           esac
+
+          # Bind label freshness to the expected head commit: require the latest
+          # labeled event's GitHub created_at to be strictly later than the
+          # commit's committer timestamp. Portable jq fromdateiso8601 parsing
+          # (no GNU date dependency); missing/unparseable values fail closed.
+          commit_json=""
+          for attempt in 1 2 3; do
+            if commit_json=$(gh api "repos/$GITHUB_REPOSITORY/commits/$expected_head_sha_lc" 2>/dev/null); then
+              break
+            fi
+            commit_json=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ -z "$commit_json" ]; then
+            echo "::error::Could not load commit $expected_head_sha_lc for PR #$PR_NUMBER to verify label '$trust_label' freshness."
+            exit 1
+          fi
+          committer_date=$(jq -r '(.commit.committer.date? // "") | if type == "string" then . else "" end' <<<"$commit_json" 2>/dev/null || true)
+          commit_epoch=$(jq -rn --arg ts "$committer_date" '$ts | fromdateiso8601' 2>/dev/null || true)
+          if [[ ! "$commit_epoch" =~ ^[0-9]+$ ]]; then
+            echo "::error::Expected head commit $expected_head_sha_lc has a missing or invalid committer timestamp; refusing label approval (fail closed)."
+            exit 1
+          fi
+          label_epoch=$(jq -rn --arg ts "$label_created_at" '$ts | fromdateiso8601' 2>/dev/null || true)
+          if [[ ! "$label_epoch" =~ ^[0-9]+$ ]]; then
+            echo "::error::Latest '$trust_label' labeled event on PR #$PR_NUMBER has a missing or invalid created_at timestamp; a maintainer/admin must re-apply the label."
+            exit 1
+          fi
+          if [ "$label_epoch" -le "$commit_epoch" ]; then
+            echo "::error::Label '$trust_label' latest labeled timestamp ($label_created_at) is not strictly later than expected head commit committer timestamp ($committer_date). An ordinary push invalidates prior approval: a maintainer/admin must remove and re-apply '$trust_label' after the push."
+            exit 1
+          fi
 
           # Resolve the real dispatcher identity from the public users/{actor}
           # endpoint (installation tokens cannot call GET /user). Never fall

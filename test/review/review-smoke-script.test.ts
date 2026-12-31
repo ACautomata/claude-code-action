@@ -82,6 +82,17 @@ case "$endpoint" in
   "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
     cat "$GH_FIXTURE_DIR/pr.json"
     ;;
+  "repos/$GITHUB_REPOSITORY/commits/"*)
+    if [ -f "$GH_FIXTURE_DIR/fail-commit" ]; then
+      echo '{"message":"mock commit API failure"}' >&2
+      exit 1
+    fi
+    if [ -f "$GH_FIXTURE_DIR/commit.json" ]; then
+      cat "$GH_FIXTURE_DIR/commit.json"
+    else
+      exit 1
+    fi
+    ;;
   users/*)
     if [ -f "$GH_FIXTURE_DIR/fail-users" ]; then
       echo '{"message":"mock users API failure"}' >&2
@@ -195,6 +206,7 @@ function createSmokeEnv(options?: {
   trustLabelPresent?: boolean;
   labelEvents?: Array<Record<string, unknown>>;
   labelActorPermission?: string;
+  committerDate?: string | null;
 }): SmokeEnv {
   const dir = mkdtempSync(join(tmpdir(), "review-smoke-script-"));
   tempDirs.push(dir);
@@ -243,6 +255,7 @@ function createSmokeEnv(options?: {
             event: "labeled",
             label: { name: TRUST_LABEL },
             actor: { login: TRUST_LABEL_ACTOR },
+            created_at: "2026-12-30T12:00:00Z",
           },
         ]
       : []);
@@ -300,6 +313,24 @@ function createSmokeEnv(options?: {
       permission: labelActorPermission,
       user: { login: TRUST_LABEL_ACTOR },
     }),
+  );
+  const committerDate =
+    options?.committerDate === undefined
+      ? "2026-12-30T10:00:00Z"
+      : options.committerDate;
+  writeFileSync(
+    join(fixtures, "commit.json"),
+    JSON.stringify(
+      committerDate === null
+        ? { sha: HEAD_SHA, commit: { committer: {} } }
+        : {
+            sha: HEAD_SHA,
+            commit: {
+              committer: { date: committerDate },
+              author: { date: committerDate },
+            },
+          },
+    ),
   );
 
   const steps = loadSmokeSteps();
@@ -882,6 +913,131 @@ describe("review-smoke.yml preflight synthetic issue_comment payload", () => {
       ).toBe(false);
       expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
     });
+  });
+});
+
+describe("review-smoke.yml label approval commit-time freshness", () => {
+  function labeledEvent(createdAt: unknown, login = TRUST_LABEL_ACTOR) {
+    return {
+      event: "labeled",
+      label: { name: TRUST_LABEL },
+      actor: { login },
+      ...(createdAt === undefined ? {} : { created_at: createdAt }),
+    };
+  }
+
+  function expectFreshnessRejected(envInfo: SmokeEnv): string {
+    const result = runPreflight(envInfo);
+    const combined = result.stdout + result.stderr;
+    expect(result.exitCode, `expected exit 1:\n${combined}`).toBe(1);
+    expect(combined).toContain("::error::");
+    expect(combined).not.toContain("Preflight OK");
+    expect(
+      existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+    ).toBe(false);
+    expect(readFileSync(envInfo.baseEnv.GITHUB_ENV!, "utf8")).toBe("");
+    return combined;
+  }
+
+  test("parses commit and label timestamps portably with jq (no GNU date -d)", () => {
+    const { preflight } = loadSmokeSteps();
+    expect(preflight.run).toContain("fromdateiso8601");
+    expect(preflight.run).toContain("/commits/");
+    expect(preflight.run).not.toContain("date -d");
+    expect(preflight.run).not.toContain("${{");
+  });
+
+  test("rejects an old label applied before a new head commit's committer timestamp (ordinary push invalidates approval)", () => {
+    const envInfo = createSmokeEnv({
+      committerDate: "2026-12-30T15:00:00Z",
+      labelEvents: [labeledEvent("2026-12-30T12:00:00Z")],
+    });
+    const combined = expectFreshnessRejected(envInfo);
+    expect(combined).toContain(TRUST_LABEL);
+    expect(
+      readFileSync(join(envInfo.fixtures, "gh-calls.log"), "utf8"),
+    ).toContain(`repos/${REPO}/commits/${HEAD_SHA}`);
+  });
+
+  test("rejects when label timestamp equals the commit committer timestamp (must be strictly later)", () => {
+    const envInfo = createSmokeEnv({
+      committerDate: "2026-12-30T12:00:00Z",
+      labelEvents: [labeledEvent("2026-12-30T12:00:00Z")],
+    });
+    expectFreshnessRejected(envInfo);
+  });
+
+  test("passes when a maintainer/admin removes and re-applies the label after push", () => {
+    const envInfo = createSmokeEnv({
+      committerDate: "2026-12-30T15:00:00Z",
+      labelActorPermission: "maintain",
+      labelEvents: [
+        {
+          ...labeledEvent("2026-12-30T12:00:00Z"),
+        },
+        { event: "unlabeled", label: { name: TRUST_LABEL } },
+        labeledEvent("2026-12-30T15:05:00Z"),
+      ],
+    });
+    const result = runPreflight(envInfo);
+    expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain("Preflight OK");
+    expect(
+      existsSync(join(envInfo.runnerTemp, "review-smoke-event.json")),
+    ).toBe(true);
+  });
+
+  test("rejects when an older post-push admin label was superseded by a pre-push latest label timestamp", () => {
+    // Latest labeled event is authoritative: even if an admin once labeled the
+    // PR, a later labeling at/before the commit committer date fails closed.
+    const envInfo = createSmokeEnv({
+      committerDate: "2026-12-30T15:00:00Z",
+      labelEvents: [
+        labeledEvent("2026-12-30T15:10:00Z"),
+        labeledEvent("2026-12-30T14:00:00Z"),
+      ],
+    });
+    expectFreshnessRejected(envInfo);
+  });
+
+  test.each([
+    ["missing created_at", undefined],
+    ["null created_at", null],
+    ["non-date created_at", "not-a-timestamp"],
+    ["non-string created_at", 1798632300],
+  ])("fails closed when latest labeled event has %s", (_label, createdAt) => {
+    const envInfo = createSmokeEnv({
+      labelEvents: [labeledEvent(createdAt)],
+    });
+    expectFreshnessRejected(envInfo);
+  });
+
+  test.each([
+    ["invalid committer date", "invalid-date"],
+    ["missing committer date", null],
+  ])("fails closed when commit fixture has %s", (_label, committerDate) => {
+    const envInfo = createSmokeEnv({
+      committerDate: committerDate as string | null,
+    });
+    const combined = expectFreshnessRejected(envInfo);
+    expect(combined).toContain("committer");
+  });
+
+  test("commit API failing all 3 attempts fails closed with 2 sleeps and no outputs", () => {
+    const envInfo = createSmokeEnv();
+    writeFileSync(join(envInfo.fixtures, "fail-commit"), "1");
+    const combined = expectFreshnessRejected(envInfo);
+    expect(combined).toContain("Could not load commit");
+    const log = readFileSync(join(envInfo.fixtures, "gh-calls.log"), "utf8");
+    expect(
+      log.split("\n").filter((l) => l.startsWith(`repos/${REPO}/commits/`))
+        .length,
+    ).toBe(3);
+    expect(
+      readFileSync(join(envInfo.fixtures, "sleep-calls.log"), "utf8")
+        .split("\n")
+        .filter(Boolean),
+    ).toHaveLength(2);
   });
 });
 

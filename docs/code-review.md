@@ -341,7 +341,15 @@ the `review-smoke-approved` label, and the dispatcher supplies required input
 Preflight requires `pr.labels` to include the label, checks that the actor of
 its latest `labeled` event has `admin` or `maintain` permission in this
 repository, and requires `expected_head_sha` to equal the PR's current `.head.sha`
-before any event file write. Checkout pins `ref` to
+before any event file write. Label approval is also bound to the
+expected head commit: preflight reads `repos/<repo>/commits/<expected_head_sha>`
+and requires the latest `labeled` event's GitHub `created_at` to be strictly
+later than the commit's `commit.committer.date`, parsing both with `jq`
+`fromdateiso8601` (no GNU `date` dependency) and failing closed on missing or
+unparseable timestamps or commit API failures. An ordinary push therefore
+requires a maintainer/admin to remove and re-apply `review-smoke-approved`
+afterwards; this enforces normal push-invalidation semantics only, not
+protection against forged git commit timestamps. Checkout pins `ref` to
 `inputs.expected_head_sha` (never the live branch/pull ref), verifies
 `git rev-parse HEAD` matches before the model step, and keeps the post-run
 head-moved assertion against that recorded baseline.
