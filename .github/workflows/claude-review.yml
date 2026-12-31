@@ -67,6 +67,10 @@ jobs:
           ANTHROPIC_BASE_URL_CHECK: ${{ vars.ANTHROPIC_BASE_URL }}
         run: |
           set -euo pipefail
+          # Kept inline rather than sourcing a repo helper: preflight runs before
+          # actions/checkout (repo scripts are not on disk yet, and checking out PR
+          # code first would precede the trust checks). Behavior stays aligned with
+          # review-smoke.yml's preflight and is execution-tested in unit tests.
           if [ "$CONFIRM_TEST_PR" != "true" ]; then
             echo "::error::Manual PR Review requires confirm_test_pr=true. It posts review and inline comments on the target PR."
             exit 1
@@ -85,7 +89,9 @@ jobs:
               break
             fi
             pr_json=""
-            sleep 5
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
           done
           if [ -z "$pr_json" ]; then
             echo "::error::Could not load pull request #$PR_NUMBER in $GITHUB_REPOSITORY (does it exist?)."
@@ -94,12 +100,17 @@ jobs:
           head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
           base_repo=$(jq -r '.base.repo.full_name // ""' <<<"$pr_json")
           state=$(jq -r '.state // ""' <<<"$pr_json")
+          draft=$(jq -r '.draft // false' <<<"$pr_json")
           if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$base_repo" != "$GITHUB_REPOSITORY" ]; then
             echo "::error::PR #$PR_NUMBER is from a fork or external base ($head_repo -> $base_repo); manual PR Review only runs on non-fork PRs in $GITHUB_REPOSITORY."
             exit 1
           fi
           if [ "$state" != "open" ]; then
             echo "::error::PR #$PR_NUMBER is $state; manual PR Review requires an open test PR."
+            exit 1
+          fi
+          if [ "$draft" = "true" ]; then
+            echo "::error::PR #$PR_NUMBER is a draft; manual PR Review requires a non-draft PR (draft PRs are skipped by review)."
             exit 1
           fi
           echo "Manual PR Review preflight OK: non-fork PR #$PR_NUMBER ($state)."
