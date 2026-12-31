@@ -1330,6 +1330,39 @@ describe("review-smoke.yml final assert gating and sticky verification", () => {
     expect(res.stdout).toContain("Smoke PASSED");
   });
 
+  test("fails when enforce verdict fail or escalated with open Important exits zero instead of gating", () => {
+    for (const verdict of ["fail", "escalated"]) {
+      for (const importantCount of ["1", "3"]) {
+        const res = runAssertScenario({
+          mode: "enforce",
+          outcome: "success",
+          verdict,
+          round: "2",
+          importantCount,
+        });
+        expect(
+          res.exitCode,
+          `expected reverse findings-gate rejection for ${verdict}/${importantCount} with outcome success, got 0:\n${res.stdout}`,
+        ).toBe(1);
+        expect(res.stdout).not.toContain("Smoke PASSED");
+        expect(res.stdout + res.stderr).toContain("::error::");
+      }
+    }
+
+    // Controls: escalated without open Important legitimately exits 0 even in
+    // enforce, and enforce findings gate non-zero / observe non-zero semantics
+    // remain unchanged (covered above and below).
+    const escalatedNoOpen = runAssertScenario({
+      mode: "enforce",
+      outcome: "success",
+      verdict: "escalated",
+      round: "3",
+      importantCount: "0",
+    });
+    expect(escalatedNoOpen.exitCode).toBe(0);
+    expect(escalatedNoOpen.stdout).toContain("Smoke PASSED");
+  });
+
   test("accepts non-zero review outcome only for enforce findings-gate verdicts backed by open Important", () => {
     const failGate = runAssertScenario({
       mode: "enforce",

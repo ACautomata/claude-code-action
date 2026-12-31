@@ -35,9 +35,10 @@
 #   4. Acceptance is a completed published review (`pass`, `fail`, or
 #      `escalated` verdict with round >= 1) whose sticky Review Ledger exists on
 #      the current PR head for this run. In `observe` findings never block, so
-#      the review step must succeed; in `enforce`, a non-zero `fail` or open
-#      `escalated` findings gate is still a smoke pass, while runtime or config
-#      errors and `skipped`/`error` verdicts always fail the smoke.
+#      the review step must succeed; in `enforce`, a `fail` or open `escalated`
+#      findings verdict must exit non-zero (outcome `success` with open Important
+#      fails the smoke, while a non-zero findings gate is a smoke pass), and
+#      runtime or config errors and `skipped`/`error` verdicts always fail.
 
 name: Review Smoke
 
@@ -510,6 +511,9 @@ jobs:
           # review-publish exited 1 (or skipped/cancelled when not completed).
           gate_exit_expected=false
           if [ "$ACTION_OUTCOME" = "success" ]; then
+            if [ "$REVIEW_MODE_INPUT" = "enforce" ] && { [ "$VERDICT" = "fail" ] || [ "$VERDICT" = "escalated" ]; } && [[ "$IMPORTANT_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+              fail_smoke "Review reported verdict '$VERDICT' with open Important count '$IMPORTANT_COUNT' in enforce mode but review step exited 0 (outcome=success); enforce findings gate did not fail the job as required."
+            fi
             gate_exit_expected=false
           elif [ "$ACTION_OUTCOME" = "failure" ] && [ "$REVIEW_MODE_INPUT" = "enforce" ]; then
             case "$VERDICT" in
