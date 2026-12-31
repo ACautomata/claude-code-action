@@ -99,6 +99,10 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
     const inputs = workflow.on.workflow_dispatch.inputs;
     expect(inputs.pr_number.required).toBe(true);
+    expect(inputs.expected_head_sha).toMatchObject({
+      required: true,
+      type: "string",
+    });
     expect(inputs.pr_number.description).toContain("trusted dedicated test PR");
     expect(inputs.pr_number.description).toContain(
       "head code runs with secrets",
@@ -150,8 +154,18 @@ describe("manual PR review and review:true smoke workflows", () => {
       smokeText.indexOf("name: Review Smoke"),
     );
     expect(headerComment).toContain("trusted");
-    expect(headerComment).toContain("refs/pull/");
+    expect(headerComment).toContain("expected_head_sha");
+    expect(headerComment).not.toContain("ref: refs/pull/");
     expect(headerComment).toContain("ANTHROPIC_API_KEY");
+
+    const checkoutStep = findStep(job.steps, "Checkout pull request head");
+    expect(checkoutStep.with.ref).toBe("${{ inputs.expected_head_sha }}");
+    const verifyCheckoutStep = findStep(
+      job.steps,
+      "Verify checkout matches expected head SHA",
+    );
+    expect(verifyCheckoutStep.run).toContain("git rev-parse HEAD");
+    expect(verifyCheckoutStep.run).not.toContain("${{");
 
     const reviewStep = findStep(
       job.steps,
