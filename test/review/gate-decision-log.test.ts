@@ -6,10 +6,12 @@ import {
   formatGateDecisionLine,
   runPrepareReview,
 } from "../../src/review/prepare-review";
+import type { ReviewEventInput } from "../../src/review/prepare-review";
 import {
   InMemoryGitHubPort,
   InMemoryGitPort,
   makeEventPayload,
+  makeIssueCommentEvent,
   MemoryStateStore,
 } from "./fakes";
 
@@ -67,6 +69,63 @@ describe("prepare review gate decision logging", () => {
     expect(decisionLines).toHaveLength(1);
     expect(decisionLines[0]).toContain("shouldRun=false");
     expect(decisionLines[0]).toContain("reason=unsubscribed");
+  });
+
+  test("logs Review gate input event and action without payload or secrets", async () => {
+    const commentLogs: string[] = [];
+    const commentEvent = makeIssueCommentEvent({
+      action: "edited",
+      body: "SECRET_BODY_DO_NOT_LOG",
+    });
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: { ...baseEnv(), GITHUB_TOKEN: "SECRET_TOKEN_DO_NOT_LOG" },
+      event: commentEvent,
+      log: (message) => commentLogs.push(message),
+    });
+    expect(commentLogs).toContain(
+      "Review gate input: event=issue_comment action=edited",
+    );
+
+    const prLogs: string[] = [];
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: baseEnv(),
+      event: makeEventPayload({ action: "opened" }),
+      log: (message) => prLogs.push(message),
+    });
+    expect(prLogs).toContain(
+      "Review gate input: event=pull_request action=opened",
+    );
+
+    const dispatchLogs: string[] = [];
+    const dispatchEvent: ReviewEventInput = {
+      name: "workflow_dispatch",
+      actor: "alice",
+      repository: "owner/repo",
+      payload: { inputs: { SECRET: "SECRET_INPUT_DO_NOT_LOG" } },
+    };
+    await runPrepareReview({
+      github: new InMemoryGitHubPort(),
+      git: new InMemoryGitPort(),
+      store: new MemoryStateStore(),
+      env: baseEnv(),
+      event: dispatchEvent,
+      log: (message) => dispatchLogs.push(message),
+    });
+    expect(dispatchLogs).toContain(
+      "Review gate input: event=workflow_dispatch action=unset",
+    );
+
+    for (const line of [...commentLogs, ...prLogs, ...dispatchLogs]) {
+      expect(line).not.toContain("SECRET_BODY_DO_NOT_LOG");
+      expect(line).not.toContain("SECRET_TOKEN_DO_NOT_LOG");
+      expect(line).not.toContain("SECRET_INPUT_DO_NOT_LOG");
+    }
   });
 
   test("logs a gate decision line on a run decision, config error and load failure", async () => {
