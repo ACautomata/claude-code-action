@@ -1,6 +1,6 @@
 /**
- * Redact well-known credential formats (GitHub, Anthropic, AWS, Slack, JWTs, private
- * keys)
+ * Redact well-known credential formats (GitHub, Anthropic, Zhipu GLM, AWS, Slack,
+ * JWTs, private keys)
  * from arbitrary text. Callers don't need to know which vendor a value belongs to.
  *
  * Vendor-prefixed formats are matched without a leading word boundary: the
@@ -23,6 +23,15 @@ export function redactSecrets(content: string): string {
   content = content.replace(
     /(?:\b|(?<=\\(?:[nrtbf"\\/]|u[0-9a-fA-F]{4}))|(?<=\[[0-9;]*m))(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
     "[REDACTED_AWS_KEY_ID]",
+  );
+
+  // Zhipu GLM API keys (used as ANTHROPIC_AUTH_TOKEN): 32 hex chars, a dot, and
+  // 16-17 alphanumerics. No vendor prefix, so keep leading/trailing boundaries
+  // (including JSON escapes and ANSI codes, as above) to avoid partial matches
+  // inside longer hashes or tokens.
+  content = content.replace(
+    /(?:\b|(?<=\\(?:[nrtbf"\\/]|u[0-9a-fA-F]{4}))|(?<=\[[0-9;]*m))[0-9a-fA-F]{32}\.[A-Za-z0-9]{16,17}\b/g,
+    "[REDACTED_ZHIPU_KEY]",
   );
 
   // Private keys in PEM or OpenSSH format. What is between the header and the footer has

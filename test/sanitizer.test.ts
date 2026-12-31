@@ -412,6 +412,60 @@ describe("redactSecrets", () => {
     expect(redactSecrets(content)).toBe(content);
   });
 
+  it("should redact Zhipu GLM API keys (32 hex, dot, 16-17 alphanumerics)", () => {
+    // Synthetic keys matching the documented/mined Zhipu format, not real credentials
+    const key16 = "0123456789abcdef0123456789abcdef.A1b2C3d4E5f6G7h8";
+    const key17 = "fedcba9876543210fedcba9876543210.Z9y8X7w6V5u4T3s2R";
+    expect(redactSecrets(`ANTHROPIC_AUTH_TOKEN=${key16}`)).toBe(
+      "ANTHROPIC_AUTH_TOKEN=[REDACTED_ZHIPU_KEY]",
+    );
+    expect(redactSecrets(`Authorization: Bearer ${key17}`)).toBe(
+      "Authorization: Bearer [REDACTED_ZHIPU_KEY]",
+    );
+    expect(redactSecrets(`401 Unauthorized: invalid api key ${key17}.`)).toBe(
+      "401 Unauthorized: invalid api key [REDACTED_ZHIPU_KEY].",
+    );
+  });
+
+  it("should redact Zhipu GLM API keys in JSON payloads, JSON escapes, and ANSI output", () => {
+    const key16 = "0123456789abcdef0123456789abcdef.A1b2C3d4E5f6G7h8";
+    const key17 = "fedcba9876543210fedcba9876543210.Z9y8X7w6V5u4T3s2R";
+    const serialized = JSON.stringify({
+      error: { message: `Invalid token ${key16}` },
+      headers: { Authorization: `Bearer ${key17}` },
+      text: `line one\n${key16}\t${key17}`,
+    });
+    const redacted = redactSecrets(serialized);
+    expect(redacted).not.toContain(key16);
+    expect(redacted).not.toContain(key17);
+    expect(redacted).not.toContain("0123456789abcdef0123456789abcdef");
+    expect(redacted).not.toContain("A1b2C3d4E5f6G7h8");
+    expect(redacted).not.toContain("Z9y8X7w6V5u4T3s2R");
+    expect(JSON.parse(redacted)).toEqual({
+      error: { message: "Invalid token [REDACTED_ZHIPU_KEY]" },
+      headers: { Authorization: "Bearer [REDACTED_ZHIPU_KEY]" },
+      text: "line one\n[REDACTED_ZHIPU_KEY]\t[REDACTED_ZHIPU_KEY]",
+    });
+
+    expect(redactSecrets(`\x1b[31m${key16}\x1b[0m`)).toBe(
+      "\x1b[31m[REDACTED_ZHIPU_KEY]\x1b[0m",
+    );
+  });
+
+  it("should not redact ordinary text or non-matching Zhipu-like shapes", () => {
+    const hex32 = "0123456789abcdef0123456789abcdef";
+    const content = [
+      "GLM-5.4 and glm-4.6 versions 1.2.3, base URL https://open.bigmodel.cn/api/paas/v4",
+      `bare md5 ${hex32}`,
+      `short id ${hex32.slice(0, 31)}.Z9y8X7w6V5u4T3s2R`,
+      `short secret ${hex32}.A1b2C3d4E5f6G`,
+      `longer secret segment ${hex32}.A1b2C3d4E5f6G7h8JK`,
+      `embedded in longer hex blob ab${hex32}.Z9y8X7w6V5u4T3s2R`,
+      `git commit ${hex32}${"a".repeat(8)}`,
+    ].join("\n");
+    expect(redactSecrets(content)).toBe(content);
+  });
+
   it("should redact private keys", () => {
     const line =
       "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";

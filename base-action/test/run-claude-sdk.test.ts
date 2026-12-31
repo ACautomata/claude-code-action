@@ -421,6 +421,156 @@ describe("runClaudeWithSdk", () => {
     }
   });
 
+  test("redacts Zhipu GLM keys from failed SDK errors and result output", async () => {
+    const consoleErrorSpy = spyOn(console, "error").mockImplementation(
+      () => {},
+    );
+    const consoleLogSpy = spyOn(console, "log").mockImplementation(() => {});
+    const core = await import("@actions/core");
+    const coreErrorSpy = spyOn(core, "error").mockImplementation(() => {});
+
+    tempDir = await mkdtemp(join(tmpdir(), "claude-sdk-"));
+    process.env.RUNNER_TEMP = tempDir;
+
+    const promptPath = join(tempDir, "prompt.txt");
+    await writeFile(promptPath, "test prompt");
+
+    const hexId = "0123456789abcdef0123456789abcdef";
+    const secret = "Z9y8X7w6V5u4T3s2R";
+    const glmKey = `${hexId}.${secret}`;
+    const resultMessage = {
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      duration_ms: 500,
+      num_turns: 1,
+      total_cost_usd: 0,
+      permission_denials: [],
+      errors: [
+        `HTTP 401 body: {"error":{"message":"invalid token ${glmKey}"}}`,
+      ],
+      result: `ANTHROPIC_AUTH_TOKEN=${glmKey}\nRequest failed`,
+    };
+
+    mock.module("@anthropic-ai/claude-agent-sdk", () => ({
+      query: async function* () {
+        yield resultMessage;
+      },
+    }));
+
+    try {
+      const { runClaudeWithSdk } = await import("../src/run-claude-sdk");
+
+      let thrown: unknown;
+      try {
+        await runClaudeWithSdk(promptPath, {
+          sdkOptions: {},
+          showFullOutput: false,
+          hasJsonSchema: false,
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBeInstanceOf(Error);
+      const loggedStrings = [
+        ...coreErrorSpy.mock.calls.map((call) => String(call[0])),
+        ...consoleLogSpy.mock.calls.map((call) => String(call[0])),
+        (thrown as Error).message,
+      ];
+      for (const text of loggedStrings) {
+        expect(text).not.toContain(glmKey);
+        expect(text).not.toContain(hexId);
+        expect(text).not.toContain(secret);
+      }
+      expect(
+        coreErrorSpy.mock.calls.some((call) =>
+          String(call[0]).includes("[REDACTED_ZHIPU_KEY]"),
+        ),
+      ).toBe(true);
+      expect((thrown as Error).message).toContain("[REDACTED_ZHIPU_KEY]");
+    } finally {
+      consoleErrorSpy.mockRestore();
+      consoleLogSpy.mockRestore();
+      coreErrorSpy.mockRestore();
+    }
+  });
+
+  test("redacts a Zhipu GLM key straddling the error length cap before truncating", async () => {
+    const consoleErrorSpy = spyOn(console, "error").mockImplementation(
+      () => {},
+    );
+    const consoleLogSpy = spyOn(console, "log").mockImplementation(() => {});
+    const core = await import("@actions/core");
+    const coreErrorSpy = spyOn(core, "error").mockImplementation(() => {});
+
+    tempDir = await mkdtemp(join(tmpdir(), "claude-sdk-"));
+    process.env.RUNNER_TEMP = tempDir;
+
+    const promptPath = join(tempDir, "prompt.txt");
+    await writeFile(promptPath, "test prompt");
+
+    const hexId = "3f9a1c7e" + "0123456789abcdef" + "01234567";
+    const secret = "Q9w8E7r6T5y4U3i2P";
+    const glmKey = `${hexId}.${secret}`;
+    // Key spans chars 1960..2010, past the 2000-char cap: if truncation ran before
+    // redaction, the cut-off key prefix would survive unredacted.
+    const straddlingError =
+      "y".repeat(1959) + ` ${glmKey} trailing context that exceeds the cap`;
+
+    const resultMessage = {
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      duration_ms: 500,
+      num_turns: 1,
+      total_cost_usd: 0,
+      permission_denials: [],
+      errors: [straddlingError],
+      result: `${glmKey} ${"z".repeat(2100)}`,
+    };
+
+    mock.module("@anthropic-ai/claude-agent-sdk", () => ({
+      query: async function* () {
+        yield resultMessage;
+      },
+    }));
+
+    try {
+      const { runClaudeWithSdk } = await import("../src/run-claude-sdk");
+
+      await expect(
+        runClaudeWithSdk(promptPath, {
+          sdkOptions: {},
+          showFullOutput: false,
+          hasJsonSchema: false,
+        }),
+      ).rejects.toThrow("Claude execution failed");
+
+      const executionErrors = coreErrorSpy.mock.calls
+        .map((call) => String(call[0]))
+        .find((line) => line.startsWith("Execution failed: "));
+      const expectedRedacted =
+        `${"y".repeat(1959)} [REDACTED_ZHIPU_KEY] trailing context that exceeds the cap`.slice(
+          0,
+          2000,
+        );
+      expect(executionErrors).toBe(`Execution failed: ${expectedRedacted}`);
+
+      for (const text of [
+        ...coreErrorSpy.mock.calls.map((call) => String(call[0])),
+        ...consoleLogSpy.mock.calls.map((call) => String(call[0])),
+      ]) {
+        expect(text).not.toContain("3f9a1c7e");
+        expect(text).not.toContain("Q9w8E7r6");
+      }
+    } finally {
+      consoleErrorSpy.mockRestore();
+      consoleLogSpy.mockRestore();
+      coreErrorSpy.mockRestore();
+    }
+  });
+
   test("with json-schema, still reports missing structured_output on a clean success without output", async () => {
     const consoleLogSpy = spyOn(console, "log").mockImplementation(() => {});
     const consoleErrorSpy = spyOn(console, "error").mockImplementation(
