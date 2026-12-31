@@ -202,13 +202,13 @@ describe("claude-review.yml manual preflight script (execution)", () => {
     expect(res.stdout).toContain("Manual PR Review preflight OK");
   });
 
-  test("fails after 3 failed gh api attempts with a clear ::error::", () => {
+  test("fails after 3 failed gh api attempts, sleeps only between attempts, and reports a clear ::error::", () => {
     const envInfo = createPreflightEnv();
     writeFileSync(join(envInfo.fixtures, "gh-fail-times"), "3");
     const res = runPreflight(envInfo);
     expect(res.exitCode).toBe(1);
     expect(readAttempts(envInfo.fixtures)).toBe(3);
-    expect(readCount(envInfo.fixtures, "sleep-calls.log")).toBe(3);
+    expect(readCount(envInfo.fixtures, "sleep-calls.log")).toBe(2);
     expect(res.stdout + res.stderr).toContain("::error::");
     expect(res.stdout + res.stderr).toContain(
       `Could not load pull request #${PR_NUMBER}`,
@@ -298,5 +298,33 @@ describe("claude-review.yml manual preflight script (execution)", () => {
       `PR #${PR_NUMBER} is closed; manual PR Review requires an open test PR.`,
     );
     expect(res.stdout).not.toContain("Manual PR Review preflight OK");
+  });
+
+  test("rejects an open draft PR like review-smoke preflight and never leaks secrets", () => {
+    const envInfo = createPreflightEnv();
+    const prPath = join(envInfo.fixtures, "pr.json");
+    const pr = JSON.parse(readFileSync(prPath, "utf8"));
+    pr.state = "open";
+    pr.draft = true;
+    writeFileSync(prPath, JSON.stringify(pr));
+
+    const res = runPreflight(envInfo);
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout + res.stderr).toContain("::error::");
+    expect(res.stdout + res.stderr).toContain("draft");
+    expect(res.stdout).not.toContain("Manual PR Review preflight OK");
+    expect(res.stdout + res.stderr).not.toContain(GH_TOKEN_PLACEHOLDER);
+    expect(res.stdout + res.stderr).not.toContain(API_KEY_PLACEHOLDER);
+  });
+
+  test("treats an absent draft field as non-draft (jq .draft // false)", () => {
+    const envInfo = createPreflightEnv();
+    const prPath = join(envInfo.fixtures, "pr.json");
+    const pr = JSON.parse(readFileSync(prPath, "utf8"));
+    delete pr.draft;
+    writeFileSync(prPath, JSON.stringify(pr));
+
+    const res = runPreflight(envInfo);
+    expect(res.exitCode, `stdout:\n${res.stdout}`).toBe(0);
   });
 });
