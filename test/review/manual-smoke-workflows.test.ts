@@ -93,6 +93,15 @@ describe("manual PR review and review:true smoke workflows", () => {
     );
     expect(claudeStep.with.claude_args).not.toContain("bypassPermissions");
     expect(claudeStep.with.claude_args).not.toContain("acceptEdits");
+    // Tighten permission/cost bounds on the external /review-pr run without
+    // touching review-pr.md reviewer standards or the variableized main model.
+    expect(claudeStep.with.claude_args).toContain(
+      '--disallowedTools "WebSearch"',
+    );
+    expect(claudeStep.with.claude_args).toContain("--max-turns 60");
+    expect(claudeStep.with.claude_args).toContain(
+      '--allowedTools "mcp__github_inline_comment__create_inline_comment"',
+    );
   });
 
   test("review-smoke.yml is manual-only, hardened, and asserts real review output", () => {

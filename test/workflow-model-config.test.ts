@@ -204,6 +204,38 @@ describe("checked-in workflow model configuration", () => {
         }
       });
 
+      if (target.path === ".github/workflows/claude-review.yml") {
+        test("disallows WebSearch, caps --max-turns at 60, and preserves auto mode and allowedTools", () => {
+          const step = steps[0]!;
+          const args = String(step.with.claude_args);
+
+          expect(args).toContain('--disallowedTools "WebSearch"');
+          expect(args).toContain("--max-turns 60");
+
+          // Check effective CLI tokens for both empty and custom model variables.
+          for (const modelVar of ["", "custom-model-9"]) {
+            const tokens = argTokens(renderClaudeArgs(args, modelVar));
+            const valueAfter = (flag: string): string | undefined => {
+              const idx = tokens.indexOf(flag);
+              expect(idx).toBeGreaterThanOrEqual(0);
+              return tokens[idx + 1];
+            };
+            expect(valueAfter("--permission-mode")).toBe("auto");
+            expect(valueAfter("--allowedTools")).toBe(
+              "mcp__github_inline_comment__create_inline_comment",
+            );
+            expect(valueAfter("--disallowedTools")).toBe("WebSearch");
+            expect(valueAfter("--max-turns")).toBe("60");
+            expect(tokens).not.toContain("--dangerously-skip-permissions");
+            if (modelVar === "") {
+              expect(tokens).not.toContain("--model");
+            } else {
+              expect(valueAfter("--model")).toBe(modelVar);
+            }
+          }
+        });
+      }
+
       if (target.kind === "external") {
         test("configures classifier via settings env and main model via one conditional --model line", () => {
           const stepsForJob = (

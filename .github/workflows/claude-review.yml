@@ -127,7 +127,11 @@ jobs:
           # --permission-mode auto: a tool call that needs permission and is outside --allowedTools
           # below and the allowed-tools list in .claude/commands/review-pr.md runs only if Claude
           # Code's safety review passes it.
+          # Code review needs no external web search (an unchecked WebSearch in
+          # auto mode previously failed after 109 turns); disallow it and cap turns.
           claude_args: |
             --permission-mode auto
             --allowedTools "mcp__github_inline_comment__create_inline_comment"
+            --disallowedTools "WebSearch"
+            --max-turns 60
             ${{ vars.ANTHROPIC_MODEL != '' && format('--model "{0}"', vars.ANTHROPIC_MODEL) || '' }}

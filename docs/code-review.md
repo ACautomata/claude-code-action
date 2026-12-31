@@ -213,6 +213,16 @@ via `settings` JSON `env` on the external `anthropics/claude-code-action@v1` ste
 it reaches the CLI), and via job `env` on the local `./` smoke step (forwarded by
 `action.yml`). Both keep `--permission-mode auto` on `ubuntu-24.04-firewall`.
 
+`PR Review` (`claude-review.yml`) runs `/review-pr` through the external
+`anthropics/claude-code-action@v1` action rather than this action's `review: true`
+pipeline, so its `claude_args` go to Claude Code directly. That step adds
+`--disallowedTools "WebSearch"` (code review does not need external web search,
+and an unchecked WebSearch previously ended in `auto_mode_unchecked` after many
+turns) and `--max-turns 60` (bounding runaway sessions independently of the
+local review mode's `review_max_turns`). The allowed inline-comment tool,
+auto permission mode, variableized `--model`, and `review-pr.md` reviewer
+quality standards are unchanged.
+
 ## Outputs
 
 Review mode adds six outputs. When `review` is not `"true"`, all of them are
