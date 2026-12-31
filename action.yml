@@ -178,7 +178,7 @@ inputs:
     required: false
     default: "false"
   review_mode:
-    description: "Review gating mode: 'observe' (advisory; findings never fail the job) or 'enforce' (exit non-zero while Important findings remain open)."
+    description: "Review gating mode: 'observe' (advisory; findings never fail the job) or 'enforce' (exit non-zero while Important findings remain open). Runtime and configuration errors fail the job in both modes."
     required: false
     default: "observe"
   review_max_rounds:
@@ -208,7 +208,7 @@ inputs:
 
 outputs:
   conclusion:
-    description: "Execution status of Claude Code ('success' or 'failure')"
+    description: "Execution status of Claude Code ('success' or 'failure'; 'failure' also when the run step throws an exception)"
     value: ${{ steps.run.outputs.conclusion }}
   execution_file:
     description: "Path to the Claude Code execution output file"
@@ -226,7 +226,7 @@ outputs:
     description: "The Claude Code session ID that can be used with --resume to continue this conversation"
     value: ${{ steps.run.outputs.session_id }}
   review_verdict:
-    description: "Review verdict: pass | fail | skipped | escalated | error"
+    description: "Review verdict: pass | fail | skipped | escalated | error (error exits 1 in both observe and enforce modes)"
     value: ${{ steps.review-publish.outputs.review_verdict }}
   review_round:
     description: "Review round number represented by the latest Review Ledger"

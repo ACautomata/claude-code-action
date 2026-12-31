@@ -661,6 +661,23 @@ describe("restoreToolConfigFromBase", () => {
       ).toBe(tool);
     });
 
+    test("renames review copies of package.json in any case", () => {
+      const tool = '{"name":"tool","bin":"x.js"}';
+      startPr();
+      write(".claude/PACKAGE.JSON", tool);
+      commit("pr");
+
+      restoreConfigFromBase("main");
+      restoreToolConfigFromBase("main");
+
+      expect(
+        readdirSync(".claude-pr", { recursive: true })
+          .map(String)
+          .filter((name) => /(^|\/)package\.json$/i.test(name)),
+      ).toEqual([]);
+      expect(read(".claude-pr/.claude/PACKAGE.JSON.txt")).toBe(tool);
+    });
+
     test("keeps every review copy", () => {
       const copy = (path: string, content: string) => {
         const oid = execFileSync("git", ["hash-object", "-w", "--stdin"], {

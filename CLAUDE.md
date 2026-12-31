@@ -27,6 +27,13 @@ Single entrypoint: `src/entrypoints/run.ts` orchestrates everything — prepare 
 
 **Prompt construction**: Tag mode's `prepareTagMode()` builds the prompt by fetching GitHub data (`src/github/data/fetcher.ts`), formatting it as markdown (`src/github/data/formatter.ts`), and writing it to a temp file via `createPrompt()`. Agent mode writes the user's prompt directly. The prompt includes issue/PR body, comments, diff, and CI status. This is the most important part of the action — it's what Claude sees.
 
+**Automated PR review (`review: true`)**: Exit-code and verdict contract: `docs/code-review.md`.
+Wiring lives in `action.yml`, verdict rules in `src/review/verdict.ts`, and sticky/inline publishing
+in `src/review/publish-review.ts`. Errors exit 1 in both modes; findings do not block in `observe`.
+Manual checks: `PR Review` (`claude-review.yml`, tag-style `/review-pr`) and `Review Smoke`
+(`review-smoke.yml`, root `action.yml` `review: true`), both `workflow_dispatch` only with an
+explicit non-fork test PR and `confirm_test_pr`.
+
 ## Things That Will Bite You
 
 - **Strict TypeScript**: `noUnusedLocals` and `noUnusedParameters` are enabled. Typecheck will fail on unused variables.
