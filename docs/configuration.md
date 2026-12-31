@@ -303,6 +303,56 @@ includes each model's resolved
 `contextWindow` and `maxOutputTokens` under `modelUsage`, so these limits are
 visible without enabling `show_full_output`.
 
+### Workflow model variables and composite action `env`
+
+This repository's checked-in workflows read model selection from GitHub Actions
+repository variables (`vars.*`) instead of hard-coding model IDs:
+
+| Repository variable                                                                                                                | Role                                                                                                                                                                                      | Behavior when unset                                                                                                      |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `ANTHROPIC_MODEL`                                                                                                                  | Main model: conditional `--model` line in `claude_args` for `claude-review`, `claude`, `issue-triage`, and `review-smoke`; `ANTHROPIC_MODEL` env for the `test-*` `base-action` workflows | No `--model` flag is passed (Claude Code default model); `base-action` tests fall back to the non-versioned `opus` alias |
+| `CLAUDE_CODE_AUTO_MODE_MODEL`                                                                                                      | Auto-mode client classifier model (a full provider model ID, such as `claude-sonnet-4-6` or a gateway model ID)                                                                           | Empty value is treated as unset; Claude Code's default classifier applies (uses `ANTHROPIC_DEFAULT_SONNET_MODEL` if set) |
+| `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_FABLE_MODEL` | Model-family routing overrides                                                                                                                                                            | Empty value is treated as unset; built-in model defaults apply                                                           |
+
+Delivery path differs by how the action is referenced:
+
+- **Local actions (`./` and `./base-action`)**: both manifests explicitly forward
+  `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `CLAUDE_CODE_AUTO_MODE_MODEL`,
+  `CLAUDE_CODE_AUTO_MODE_SERVER`, and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as `${{ env.* }}`
+  in the run step's `env`, so job/workflow `env` values reach the CLI.
+- **Published external actions (`anthropics/claude-code-action@v1` or `@main`)**:
+  keep the external `uses:` ref and do not rely on job `env` for variables its
+  manifest does not forward (such as `CLAUDE_CODE_AUTO_MODE_MODEL`,
+  `ANTHROPIC_DEFAULT_FABLE_MODEL`, or `CLAUDE_CODE_AUTO_MODE_SERVER`). Pass the
+  classifier and auto-mode env settings through the `settings` input's JSON `env`
+  block — Claude Code applies `settings.json` `env` entries to its process
+  environment (the officially documented way to set `CLAUDE_CODE_AUTO_MODE_MODEL`) —
+  and pass the main model as one conditional `--model` line in `claude_args`:
+
+```yaml
+- uses: anthropics/claude-code-action@v1
+  with:
+    settings: |
+      {
+        "env": {
+          "CLAUDE_CODE_AUTO_MODE_MODEL": "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}"
+        }
+      }
+    claude_args: |
+      --permission-mode auto
+      ${{ vars.ANTHROPIC_MODEL != '' && format('--model "{0}"', vars.ANTHROPIC_MODEL) || '' }}
+```
+
+When `vars.ANTHROPIC_MODEL` is empty, that line renders as a blank line, never a
+dangling `--model` flag. `--model` overrides both `ANTHROPIC_MODEL` and settings
+`model`, and downstream `claude_args` `--model` / `--fallback-model` handling is
+unchanged. Keep one source per role to avoid conflicts: do not set the classifier
+in both job `env` and `settings.env`, and do not combine an `ANTHROPIC_MODEL` env
+override with `--model` on the same step. These settings never set
+`permissions.defaultMode`; `--permission-mode auto`,
+`runs-on: ubuntu-24.04-firewall`, and `.github/egress-firewall.yaml` remain required
+and checked by `.github/scripts/check_workflow_hardening.py`.
+
 ## Claude Code Settings
 
 You can provide Claude Code settings to customize behavior such as model selection, environment variables, permissions, and hooks. Settings can be provided either as a JSON string or a path to a settings file.

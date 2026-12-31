@@ -203,6 +203,16 @@ For Bedrock, Vertex, or Foundry use that provider's model identifier as usual.
 Keep `--permission-mode auto`: auto mode needs a supported model (use
 `claude-opus-4-6` or newer).
 
+The checked-in `PR Review` (`claude-review.yml`) and `Review Smoke`
+(`review-smoke.yml`) workflows take their model from repository variables (see
+[Workflow model variables](./configuration.md#workflow-model-variables-and-composite-action-env)).
+`vars.ANTHROPIC_MODEL` is rendered as a conditional `--model` line in `claude_args`
+(omitted cleanly when unset, and still subject to the `--model` / `--fallback-model`
+rules above). The auto-mode classifier comes from `vars.CLAUDE_CODE_AUTO_MODE_MODEL`:
+via `settings` JSON `env` on the external `anthropics/claude-code-action@v1` step (so
+it reaches the CLI), and via job `env` on the local `./` smoke step (forwarded by
+`action.yml`). Both keep `--permission-mode auto` on `ubuntu-24.04-firewall`.
+
 ## Outputs
 
 Review mode adds six outputs. When `review` is not `"true"`, all of them are

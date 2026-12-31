@@ -467,6 +467,11 @@ runs:
 
         # Model configuration
         NODE_VERSION: ${{ env.NODE_VERSION }}
+        ANTHROPIC_MODEL: ${{ env.ANTHROPIC_MODEL }}
+        ANTHROPIC_DEFAULT_FABLE_MODEL: ${{ env.ANTHROPIC_DEFAULT_FABLE_MODEL }}
+        CLAUDE_CODE_AUTO_MODE_MODEL: ${{ env.CLAUDE_CODE_AUTO_MODE_MODEL }}
+        CLAUDE_CODE_AUTO_MODE_SERVER: ${{ env.CLAUDE_CODE_AUTO_MODE_SERVER }}
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: ${{ env.CLAUDE_CODE_AUTO_COMPACT_WINDOW }}
 
         # Provider configuration
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key || env.ANTHROPIC_API_KEY }}

@@ -12,19 +12,19 @@ on:
 permissions:
   contents: read
 
-# Pin the model so these tests don't depend on the CLI's default model,
-# which can change with each Claude Code release.
+# Default to the non-versioned `opus` alias so tests don't depend on a pinned release
+# version; override with the ANTHROPIC_MODEL repository variable.
 env:
-  ANTHROPIC_MODEL: claude-opus-5
+  ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL || 'opus' }}
   # Anthropic-compatible endpoint (Zhipu GLM maps claude-* model names server-side)
   ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
   ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
-  # Route opus/fable to GLM-5.4 and the rest (sonnet/haiku/auto-mode classifier) to GLM-5.3-Flash
-  ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4[1m]"
-  ANTHROPIC_DEFAULT_FABLE_MODEL: "glm-5.4[1m]"
-  ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
-  ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
-  CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
+  # Model family and classifier overrides from repository variables (empty = unset).
+  ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.ANTHROPIC_DEFAULT_OPUS_MODEL }}
+  ANTHROPIC_DEFAULT_FABLE_MODEL: ${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}
+  ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.ANTHROPIC_DEFAULT_SONNET_MODEL }}
+  ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.ANTHROPIC_DEFAULT_HAIKU_MODEL }}
+  CLAUDE_CODE_AUTO_MODE_MODEL: ${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}
   CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
   API_TIMEOUT_MS: "3000000"
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"

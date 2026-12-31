@@ -45,10 +45,22 @@ describe("manual PR review and review:true smoke workflows", () => {
     expect(job.if).toContain(
       "github.event.pull_request.head.repo.full_name == github.repository",
     );
-    // Temporary GLM compatibility: client-side auto-mode classifier via
-    // CLAUDE_CODE_AUTO_MODE_MODEL while keeping explicit --permission-mode auto.
-    expect(String(job.env.CLAUDE_CODE_AUTO_MODE_SERVER)).toBe("0");
-    expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe("glm-5.3-flash[1m]");
+    // Temporary GLM compatibility: client-side auto-mode classifier configured
+    // through reachable settings env (external composite manifests do not forward
+    // CLAUDE_CODE_AUTO_MODE_MODEL / CLAUDE_CODE_AUTO_MODE_SERVER from job env),
+    // while keeping explicit --permission-mode auto.
+    expect(job.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined();
+    expect(job.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBeUndefined();
+    const claudeStepForSettings = job.steps.find(
+      (step: Record<string, any>) =>
+        step.uses === "anthropics/claude-code-action@v1",
+    );
+    const settings = JSON.parse(claudeStepForSettings.with.settings);
+    expect(settings.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBe("0");
+    expect(settings.env.CLAUDE_CODE_AUTO_MODE_MODEL).toBe(
+      "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
+    );
+    expect(settings.permissions?.defaultMode).toBeUndefined();
     expect(text).toContain("2027-02-16");
 
     const preflight = findStep(
@@ -155,7 +167,11 @@ describe("manual PR review and review:true smoke workflows", () => {
     );
     expect(reviewStep.with.claude_args).toContain("--permission-mode auto");
     expect(reviewStep.with.claude_args).toContain("--disallowedTools");
-    expect(reviewStep.with.claude_args).toContain('--model "claude-opus-4-7"');
+    expect(reviewStep.with.claude_args).toContain(
+      "${{ vars.ANTHROPIC_MODEL != '' && format('--model \"{0}\"', vars.ANTHROPIC_MODEL) || '' }}",
+    );
+    expect(reviewStep.with.claude_args).not.toContain("claude-opus-4-7");
+    expect(String(reviewStep.with.claude_args)).not.toContain("glm-");
 
     const assertStep = findStep(
       job.steps,

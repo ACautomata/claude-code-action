@@ -17,13 +17,10 @@ jobs:
       # Anthropic-compatible endpoint (Zhipu GLM maps claude-* model names server-side)
       ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
-      # Route opus/fable to GLM-5.4 and the rest (sonnet/haiku/auto-mode classifier) to GLM-5.3-Flash
-      ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4[1m]"
-      ANTHROPIC_DEFAULT_FABLE_MODEL: "glm-5.4[1m]"
-      ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
-      CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
+      # Model routing overrides; unset variables pass "" which Claude Code treats as unset.
+      ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.ANTHROPIC_DEFAULT_OPUS_MODEL }}
+      ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.ANTHROPIC_DEFAULT_SONNET_MODEL }}
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.ANTHROPIC_DEFAULT_HAIKU_MODEL }}
       API_TIMEOUT_MS: "3000000"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 
@@ -41,9 +38,21 @@ jobs:
           prompt: "/label-issue REPO: ${{ github.repository }} ISSUE_NUMBER: ${{ github.event.issue.number }}"
           # Authenticate with the repository's static API key instead of workload identity federation
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Classifier and compact window via settings env (reaches the CLI directly).
+          settings: |
+            {
+              "env": {
+                "CLAUDE_CODE_AUTO_MODE_MODEL": "${{ vars.CLAUDE_CODE_AUTO_MODE_MODEL }}",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "${{ vars.ANTHROPIC_DEFAULT_FABLE_MODEL }}",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "512000"
+              }
+            }
           # --permission-mode auto: a tool call that needs permission and is outside the allowed-tools list in
           # .claude/commands/label-issue.md runs only if Claude Code's safety review passes it. Tools in
-          # --disallowedTools never run. --model is set because Claude Code's default model changes between releases.
-          claude_args: '--model claude-opus-5 --permission-mode auto --disallowedTools "WebFetch,WebSearch,Write,Edit,MultiEdit,NotebookEdit"'
+          # --disallowedTools never run. Set vars.ANTHROPIC_MODEL to pin the model; unset uses Claude Code's default.
+          claude_args: |
+            --permission-mode auto
+            --disallowedTools "WebFetch,WebSearch,Write,Edit,MultiEdit,NotebookEdit"
+            ${{ vars.ANTHROPIC_MODEL != '' && format('--model "{0}"', vars.ANTHROPIC_MODEL) || '' }}
           allowed_non_write_users: "*" # Required for issue triage workflow, if users without repo write access create issues
           github_token: ${{ secrets.GITHUB_TOKEN }}
