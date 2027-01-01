@@ -14,6 +14,7 @@ import {
   trimLedgerForStorage,
 } from "./ledger";
 import { formatMetricsLine } from "./metrics";
+import type { ProviderRateLimit } from "./rate-limit";
 import type {
   Category,
   Disposition,
@@ -498,6 +499,51 @@ export function formatEscalationStickyComment(
 
 export function formatErrorSummary(reason: string): string {
   return `## Claude Code Review\n\n**Verdict:** \`error\`\n\n${redactSecrets(reason)}\n\nNo review comments were posted.`;
+}
+
+/**
+ * Step summary for a run stopped by a provider rate limit. Names the provider,
+ * HTTP status and reset time, and states that no review state changed.
+ */
+export function formatRateLimitSummary(
+  rateLimit: ProviderRateLimit,
+  ledger: Ledger,
+): string {
+  const resetLine =
+    rateLimit.reset_at !== null
+      ? `- Reset time: \`${rateLimit.reset_at}\``
+      : "- Reset time: unknown (no absolute reset time in the provider error)";
+  const lines = [
+    "## Claude Code Review",
+    "",
+    "**Verdict:** `rate_limited`",
+    "",
+    "The model provider rate-limited this review run (HTTP 429). This is not a review result: the Review Ledger, review round, and finding counts are unchanged.",
+    "",
+    `- Provider: \`${rateLimit.provider}\``,
+    `- Status: \`${rateLimit.status}\``,
+    resetLine,
+  ];
+  if (rateLimit.retry_after_seconds !== null) {
+    lines.push(`- Retry after: \`${rateLimit.retry_after_seconds}\` seconds`);
+  }
+  if (rateLimit.attempts !== undefined) {
+    lines.push(`- Attempts: \`${rateLimit.attempts}\``);
+  }
+  if (rateLimit.max_wait_seconds !== undefined) {
+    lines.push(`- Max in-job wait: \`${rateLimit.max_wait_seconds}\` seconds`);
+  }
+  lines.push(
+    "",
+    `Provider message: ${sanitizeContent(rateLimit.message, 500)}`,
+    "",
+    `Round: ${ledger.round} · Open Important: ${openImportantCount(ledger)}`,
+    "",
+    formatMetricsLine(ledger),
+    "",
+    "No review comments were posted. Wait for the reset window, then re-run the review; this run does not consume a review round.",
+  );
+  return redactSecrets(lines.join("\n"));
 }
 
 export function formatHeadUnavailableSummary(): string {

@@ -26,6 +26,7 @@ describe("parseReviewConfig", () => {
       postInline: true,
       subscriptionLabel: "claude-review:auto",
       maxTurns: 30,
+      rateLimitMaxWaitSeconds: 300,
       confidenceThreshold: 0.8,
       triggerPhrase: "@claude",
       allowedBots: "",
@@ -41,6 +42,7 @@ describe("parseReviewConfig", () => {
       subscriptionLabel: "review:auto",
       maxTurns: "10",
       maxBudgetUsd: "1.5",
+      rateLimitMaxWaitSeconds: "120",
       triggerPhrase: "/review",
       allowedBots: "dependabot[bot]",
     });
@@ -53,6 +55,7 @@ describe("parseReviewConfig", () => {
     expect(result.config.subscriptionLabel).toBe("review:auto");
     expect(result.config.maxTurns).toBe(10);
     expect(result.config.maxBudgetUsd).toBe(1.5);
+    expect(result.config.rateLimitMaxWaitSeconds).toBe(120);
     expect(result.config.triggerPhrase).toBe("/review");
     expect(result.config.allowedBots).toBe("dependabot[bot]");
   });
@@ -71,6 +74,26 @@ describe("parseReviewConfig", () => {
     ["zero budget", { maxBudgetUsd: "0" }, "review_max_budget_usd"],
     ["negative budget", { maxBudgetUsd: "-2" }, "review_max_budget_usd"],
     ["non-numeric budget", { maxBudgetUsd: "lots" }, "review_max_budget_usd"],
+    [
+      "negative rate limit wait",
+      { rateLimitMaxWaitSeconds: "-1" },
+      "review_rate_limit_max_wait_seconds",
+    ],
+    [
+      "fractional rate limit wait",
+      { rateLimitMaxWaitSeconds: "1.5" },
+      "review_rate_limit_max_wait_seconds",
+    ],
+    [
+      "non-numeric rate limit wait",
+      { rateLimitMaxWaitSeconds: "abc" },
+      "review_rate_limit_max_wait_seconds",
+    ],
+    [
+      "empty rate limit wait",
+      { rateLimitMaxWaitSeconds: "" },
+      "review_rate_limit_max_wait_seconds",
+    ],
   ])("rejects %s", (_name, inputs, field) => {
     const result = parseReviewConfig(inputs);
     expect(result.ok).toBe(false);
@@ -83,6 +106,12 @@ describe("parseReviewConfig", () => {
     const result = parseReviewConfig({ maxBudgetUsd: "" });
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.config.maxBudgetUsd).toBeUndefined();
+  });
+
+  test("accepts 0 to disable in-job rate-limit retry", () => {
+    const result = parseReviewConfig({ rateLimitMaxWaitSeconds: "0" });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.config.rateLimitMaxWaitSeconds).toBe(0);
   });
 });
 

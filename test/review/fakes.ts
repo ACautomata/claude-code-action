@@ -58,6 +58,7 @@ export function defaultConfig(
     postInline: true,
     subscriptionLabel: "claude-review:auto",
     maxTurns: 30,
+    rateLimitMaxWaitSeconds: 300,
     confidenceThreshold: 0.8,
     triggerPhrase: "@claude",
     allowedBots: "",

@@ -15,6 +15,7 @@ export const ReviewConfigSchema = z
     subscriptionLabel: z.string().min(1),
     maxTurns: z.number().int().min(1),
     maxBudgetUsd: z.number().positive().optional(),
+    rateLimitMaxWaitSeconds: z.number().int().min(0).default(300),
     confidenceThreshold: z.number().min(0).max(1),
     triggerPhrase: z.string().min(1),
     allowedBots: z.string(),

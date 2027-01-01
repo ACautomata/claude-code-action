@@ -6,7 +6,8 @@ export type DispositionOutcome =
   | "skipped"
   | "error"
   | "config-error"
-  | "escalated";
+  | "escalated"
+  | "rate-limited";
 
 export interface DispositionInput {
   mode: Mode;
@@ -36,6 +37,12 @@ export function computeDisposition(input: DispositionInput): Disposition {
 
   if (input.outcome === "config-error") {
     return { ...base, verdict: "error", exitCode: 1 };
+  }
+  if (input.outcome === "rate-limited") {
+    // A provider rate limit is not a review result. It fails in both modes
+    // like a runtime error, but with its own verdict so orchestrators can
+    // tell a self-healing quota window apart from a broken review.
+    return { ...base, verdict: "rate_limited", exitCode: 1 };
   }
   if (input.outcome === "error") {
     return {
