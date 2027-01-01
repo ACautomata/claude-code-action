@@ -36,6 +36,10 @@ _Avoid_: diff-only prompt
 允许自动评审运行的最大轮次数（默认 3），达到后停止自动重审并升级交还人类。
 _Avoid_: timeout
 
+**Provider Rate Limit（供应商限流）**:
+模型供应商以 HTTP 429 或配额耗尽拒绝一次评审运行的状态；它是可自愈的外部窗口，不是评审结论。命中时输出 `rate_limited` 判定与 `review_rate_limit` 信号，不写 GitHub、不改 Review Ledger、不消耗 Round Cap、不升级。
+_Avoid_: review error, retry failure
+
 **Base Rules（基线规则）**:
 从受保护的 base/default 分支读取的评审规则（如 `REVIEW.md`），定义 Important 标准、Nit 上限与检查范围，不信任 PR 工作区内的同名副本。
 _Avoid_: custom prompt

@@ -3,6 +3,12 @@ import {
   escapeShellMeta,
   unescapeShellMeta,
 } from "../../base-action/src/parse-sdk-options";
+import {
+  DEFAULT_RATE_LIMIT_MAX_WAIT_SECONDS,
+  parseProviderRateLimitJson,
+  parseRateLimitMaxWaitSecondsInput,
+  type ProviderRateLimit,
+} from "./rate-limit";
 import { structuredOutputJsonSchemaString } from "./schema";
 import type { Mode, ReviewConfig } from "./types";
 
@@ -48,6 +54,7 @@ export interface ReviewConfigInput {
   subscriptionLabel?: string;
   maxTurns?: string;
   maxBudgetUsd?: string;
+  rateLimitMaxWaitSeconds?: string;
   triggerPhrase?: string;
   allowedBots?: string;
 }
@@ -83,6 +90,7 @@ export function parsePrepareEnv(env: Env): PreparedEnv {
       subscriptionLabel: env.REVIEW_SUBSCRIPTION_LABEL,
       maxTurns: env.REVIEW_MAX_TURNS,
       maxBudgetUsd: env.REVIEW_MAX_BUDGET_USD,
+      rateLimitMaxWaitSeconds: env.REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS,
       triggerPhrase: env.TRIGGER_PHRASE,
       allowedBots: env.ALLOWED_BOTS,
     },
@@ -100,6 +108,7 @@ export interface PublishEnv {
   mode: Mode;
   structuredOutput?: string;
   runConclusion?: string;
+  providerRateLimit?: ProviderRateLimit;
   stateDir: string;
 }
 
@@ -107,6 +116,9 @@ export interface PublishEnv {
 export function parsePublishEnv(env: Env): PublishEnv {
   const rawMode = env.REVIEW_MODE?.trim().toLowerCase();
   const mode: Mode = rawMode === "enforce" ? "enforce" : "observe";
+  const providerRateLimit = parseProviderRateLimitJson(
+    env.REVIEW_PROVIDER_RATE_LIMIT,
+  );
   return {
     mode,
     ...(env.STRUCTURED_OUTPUT !== undefined
@@ -115,6 +127,7 @@ export function parsePublishEnv(env: Env): PublishEnv {
     ...(env.REVIEW_RUN_CONCLUSION !== undefined
       ? { runConclusion: env.REVIEW_RUN_CONCLUSION }
       : {}),
+    ...(providerRateLimit ? { providerRateLimit } : {}),
     stateDir: stateDirFromEnv(env),
   };
 }
@@ -143,6 +156,7 @@ function defaultConfig(): ReviewConfig {
     postInline: true,
     subscriptionLabel: "claude-review:auto",
     maxTurns: 30,
+    rateLimitMaxWaitSeconds: DEFAULT_RATE_LIMIT_MAX_WAIT_SECONDS,
     confidenceThreshold: DEFAULT_CONFIDENCE_THRESHOLD,
     triggerPhrase: "@claude",
     allowedBots: "",
@@ -224,6 +238,17 @@ export function parseReviewConfig(
       } else {
         config.maxBudgetUsd = budget;
       }
+    }
+  }
+
+  if (inputs.rateLimitMaxWaitSeconds !== undefined) {
+    const parsedWait = parseRateLimitMaxWaitSecondsInput(
+      inputs.rateLimitMaxWaitSeconds,
+    );
+    if (!parsedWait.ok) {
+      errors.push("review_rate_limit_max_wait_seconds must be an integer >= 0");
+    } else {
+      config.rateLimitMaxWaitSeconds = parsedWait.value;
     }
   }
 

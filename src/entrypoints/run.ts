@@ -77,6 +77,15 @@ import { updateCommentLink } from "./update-comment-link";
 import { formatTurnsFromData } from "./format-turns";
 import type { Turn } from "./format-turns";
 import { redactSecrets } from "../github/utils/sanitizer";
+import {
+  formatProviderRateLimitFailure,
+  providerIdentifierFromEnv,
+  providerRateLimitFromError,
+  providerRateLimitToJson,
+  rateLimitMaxWaitSecondsFromEnv,
+  runWithProviderRateLimitRetry,
+  type ProviderRateLimit,
+} from "../review/rate-limit";
 // Base-action imports (used directly instead of subprocess)
 import { setupWorkloadIdentity } from "../../base-action/src/workload-identity";
 import type { WorkloadIdentityHandle } from "../../base-action/src/workload-identity";
@@ -536,10 +545,12 @@ async function run() {
       return undo;
     });
 
-    let claudeResult: ClaudeRunResult;
-    hadSession = true;
-    try {
-      claudeResult = await runClaude(promptConfig.path, {
+    // Review mode passes the in-job rate-limit wait budget; outside review
+    // mode the env var is unset and the run behaves exactly as before.
+    const rateLimitMaxWaitSeconds = rateLimitMaxWaitSecondsFromEnv(process.env);
+    const providerIdentifier = providerIdentifierFromEnv(process.env);
+    const runClaudeAttempt = () =>
+      runClaude(promptConfig.path, {
         claudeArgs: prepareResult.claudeArgs,
         disallowedTools: disallowedTools.join(","),
         appendSystemPrompt: process.env.APPEND_SYSTEM_PROMPT,
@@ -549,6 +560,36 @@ async function run() {
         // Tag mode has no allow rules for file edits, so it needs a mode that allows them.
         ...(modeName === "tag" && { fallbackPermissionMode: "acceptEdits" }),
       });
+
+    let claudeResult: ClaudeRunResult;
+    hadSession = true;
+    try {
+      if (rateLimitMaxWaitSeconds === undefined) {
+        claudeResult = await runClaudeAttempt();
+      } else {
+        // Provider 429s can be retried within the job while the reset window
+        // fits the budget. Only the final outcome is reported to the publish
+        // step, which is the only place review comments and ledger updates
+        // are written, so retries cannot duplicate GitHub side effects.
+        const outcome = await runWithProviderRateLimitRetry({
+          run: runClaudeAttempt,
+          provider: providerIdentifier,
+          maxWaitSeconds: rateLimitMaxWaitSeconds,
+          onWait: ({ attempt, delayMs, rateLimit }) => {
+            console.log(
+              `Provider rate limit from ${rateLimit.provider} (HTTP ${rateLimit.status}); waiting ${Math.ceil(delayMs / 1000)}s before attempt ${attempt + 1}.`,
+            );
+          },
+        });
+        if (outcome.kind === "rate-limited") {
+          const failure = new Error(
+            formatProviderRateLimitFailure(outcome.rateLimit),
+          ) as Error & { providerRateLimit?: ProviderRateLimit };
+          failure.providerRateLimit = outcome.rateLimit;
+          throw failure;
+        }
+        claudeResult = outcome.value;
+      }
     } finally {
       restoreSessionFiles();
       // The action's own git commands from here on hold the job's credentials,
@@ -579,6 +620,15 @@ async function run() {
     if (!prepareCompleted) {
       prepareSuccess = false;
       prepareError = errorMessage;
+    }
+    const providerRateLimit = providerRateLimitFromError(error);
+    if (providerRateLimit) {
+      // Carried to the review publish step through step outputs/env; it never
+      // scrapes logs. Outside review mode the run step has no consumer for it.
+      core.setOutput(
+        "provider_rate_limit",
+        providerRateLimitToJson(providerRateLimit),
+      );
     }
     claudeSuccess = false;
     core.setOutput("conclusion", "failure");

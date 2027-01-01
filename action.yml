@@ -205,6 +205,10 @@ inputs:
     description: "Optional per-run cost ceiling in USD (passed as --max-budget-usd when non-empty)."
     required: false
     default: ""
+  review_rate_limit_max_wait_seconds:
+    description: "Maximum total seconds the action may wait in-job for a provider rate-limit (HTTP 429) reset window before failing fast with verdict rate_limited. Non-negative integer; 0 disables in-job retry."
+    required: false
+    default: "300"
 
 outputs:
   conclusion:
@@ -226,7 +230,7 @@ outputs:
     description: "The Claude Code session ID that can be used with --resume to continue this conversation"
     value: ${{ steps.run.outputs.session_id }}
   review_verdict:
-    description: "Review verdict: pass | fail | skipped | escalated | error (error exits 1 in both observe and enforce modes)"
+    description: "Review verdict: pass | fail | skipped | escalated | error | rate_limited (error and rate_limited exit 1 in both observe and enforce modes)"
     value: ${{ steps.review-publish.outputs.review_verdict }}
   review_round:
     description: "Review round number represented by the latest Review Ledger"
@@ -243,6 +247,9 @@ outputs:
   review_ledger:
     description: "Compact JSON of the Review Ledger after this run: an empty ledger when no ledger was loaded (first review or a skip before loading), otherwise the loaded or updated ledger preserved on skips and runtime errors"
     value: ${{ steps.review-publish.outputs.review_ledger }}
+  review_rate_limit:
+    description: "Compact JSON object describing a provider rate limit (HTTP 429) that stopped the review run: provider, status, reset_at, retry_after_seconds, message, attempts, max_wait_seconds. Empty string when the run was not stopped by a provider rate limit"
+    value: ${{ steps.review-publish.outputs.review_rate_limit }}
 
 runs:
   using: "composite"
@@ -372,6 +379,7 @@ runs:
         REVIEW_SUBSCRIPTION_LABEL: ${{ inputs.review_subscription_label }}
         REVIEW_MAX_TURNS: ${{ inputs.review_max_turns }}
         REVIEW_MAX_BUDGET_USD: ${{ inputs.review_max_budget_usd }}
+        REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS: ${{ inputs.review_rate_limit_max_wait_seconds }}
         USER_CLAUDE_ARGS: ${{ inputs.claude_args }}
         BASE_BRANCH: ${{ inputs.base_branch }}
         ALLOWED_BOTS: ${{ inputs.allowed_bots }}
@@ -474,6 +482,9 @@ runs:
         INCLUDE_FIX_LINKS: ${{ inputs.review == 'true' && 'false' || inputs.include_fix_links }}
         ADDITIONAL_PERMISSIONS: ${{ inputs.additional_permissions }}
         CLAUDE_ARGS: ${{ inputs.review == 'true' && steps.review-prepare.outputs.claude_args || inputs.claude_args }}
+        # In-job provider 429 retry budget, set only in review mode so
+        # non-review runs keep their existing behavior.
+        REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS: ${{ inputs.review == 'true' && inputs.review_rate_limit_max_wait_seconds || '' }}
         ALL_INPUTS: ${{ toJson(inputs) }}
 
         # Base-action inputs
@@ -590,6 +601,7 @@ runs:
         GITHUB_TOKEN: ${{ steps.run.outputs.github_token || github.token }}
         STRUCTURED_OUTPUT: ${{ steps.run.outputs.structured_output }}
         REVIEW_RUN_CONCLUSION: ${{ steps.run.outputs.conclusion }}
+        REVIEW_PROVIDER_RATE_LIMIT: ${{ steps.run.outputs.provider_rate_limit }}
         REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}
         REVIEW_STATE_DIR: ${{ runner.temp }}/claude-review
         BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"

@@ -136,6 +136,26 @@ describe("review config validation matrix", () => {
       input: { maxBudgetUsd: "Infinity" },
       field: "review_max_budget_usd",
     },
+    {
+      name: "rate limit wait negative",
+      input: { rateLimitMaxWaitSeconds: "-1" },
+      field: "review_rate_limit_max_wait_seconds",
+    },
+    {
+      name: "rate limit wait fractional",
+      input: { rateLimitMaxWaitSeconds: "1.5" },
+      field: "review_rate_limit_max_wait_seconds",
+    },
+    {
+      name: "rate limit wait non-numeric",
+      input: { rateLimitMaxWaitSeconds: "wait" },
+      field: "review_rate_limit_max_wait_seconds",
+    },
+    {
+      name: "rate limit wait empty",
+      input: { rateLimitMaxWaitSeconds: "" },
+      field: "review_rate_limit_max_wait_seconds",
+    },
   ];
 
   test.each(invalidCases)(
@@ -156,6 +176,7 @@ describe("review config validation matrix", () => {
       maxNits: "0",
       maxTurns: "1",
       maxBudgetUsd: "0.01",
+      rateLimitMaxWaitSeconds: "0",
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -165,6 +186,7 @@ describe("review config validation matrix", () => {
       maxNits: 0,
       maxTurns: 1,
       maxBudgetUsd: 0.01,
+      rateLimitMaxWaitSeconds: 0,
     });
   });
 
@@ -213,6 +235,21 @@ describe("fatal config error flow", () => {
       name: "review_mode=strict",
       env: { REVIEW_MODE: "strict" },
       field: "review_mode",
+    },
+    {
+      name: "review_rate_limit_max_wait_seconds=-1",
+      env: { REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS: "-1" },
+      field: "review_rate_limit_max_wait_seconds",
+    },
+    {
+      name: "review_rate_limit_max_wait_seconds=1.5",
+      env: { REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS: "1.5" },
+      field: "review_rate_limit_max_wait_seconds",
+    },
+    {
+      name: "review_rate_limit_max_wait_seconds=abc",
+      env: { REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS: "abc" },
+      field: "review_rate_limit_max_wait_seconds",
     },
   ];
 

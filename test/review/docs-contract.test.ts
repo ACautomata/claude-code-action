@@ -58,11 +58,11 @@ const metadata = parseYaml("action.yml") as Metadata;
 const docs = read("docs/code-review.md");
 
 describe("automated code review docs contract", () => {
-  test("documents all eight review inputs with their action.yml defaults", () => {
+  test("documents all nine review inputs with their action.yml defaults", () => {
     const inputs = Object.entries(metadata.inputs).filter(
       ([name]) => name === "review" || name.startsWith("review_"),
     );
-    expect(inputs).toHaveLength(8);
+    expect(inputs).toHaveLength(9);
     for (const [name, input] of inputs) {
       const row = docsRow(name, docs);
       expect(row, `missing docs table row for ${name}`).toBeDefined();
@@ -72,11 +72,11 @@ describe("automated code review docs contract", () => {
     }
   });
 
-  test("documents all six review outputs", () => {
+  test("documents all seven review outputs", () => {
     const outputs = Object.entries(metadata.outputs).filter(
       ([name]) => name === "review" || name.startsWith("review_"),
     );
-    expect(outputs).toHaveLength(6);
+    expect(outputs).toHaveLength(7);
     for (const [name] of outputs) {
       const row = docsRow(name, docs);
       expect(row, `missing docs table row for ${name}`).toBeDefined();
@@ -164,6 +164,22 @@ describe("automated code review docs contract", () => {
       "only a fatal configuration error fails in `observe`",
     );
     expect(docs).toContain("Review gate decision:");
+  });
+
+  test("documents the rate_limited verdict and review_rate_limit output", () => {
+    const row = docsRow("rate_limited", docs);
+    expect(row).toBeDefined();
+    const cells = row!.split("|").map((cell) => cell.trim());
+    expect(cells[3]).toBe("`1`");
+    expect(cells[4]).toBe("`1`");
+    expect(docs).toContain("review_rate_limit_max_wait_seconds");
+    expect(docs).toContain("Provider rate limits");
+    const outputRow = docsRow("review_rate_limit", docs);
+    expect(outputRow).toBeDefined();
+    expect(outputRow).toContain("provider");
+    expect(outputRow).toContain("reset_at");
+    expect(outputRow).toContain("retry_after_seconds");
+    expect(docs).toContain("`rate_limited`");
   });
 
   test("documents metrics, identity, manual thread resolution and skip rules", () => {
