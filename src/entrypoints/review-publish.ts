@@ -34,6 +34,7 @@ async function main(): Promise<void> {
     review_nit_count: "0",
     review_suppressed_count: "0",
     review_ledger: fallbackLedger(),
+    review_rate_limit: "",
   };
   let summary = "";
 
@@ -63,6 +64,7 @@ async function main(): Promise<void> {
   core.setOutput("review_nit_count", outputs.review_nit_count);
   core.setOutput("review_suppressed_count", outputs.review_suppressed_count);
   core.setOutput("review_ledger", outputs.review_ledger);
+  core.setOutput("review_rate_limit", outputs.review_rate_limit);
 
   if (summary && env.GITHUB_STEP_SUMMARY) {
     try {

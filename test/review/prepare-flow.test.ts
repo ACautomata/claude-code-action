@@ -131,12 +131,14 @@ describe("prepare review flow", () => {
         REVIEW_MODE: "enforce",
         REVIEW_MAX_TURNS: "12",
         REVIEW_MAX_BUDGET_USD: "2.5",
+        REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS: "45",
       }),
     });
     const result = await runPrepareReview(deps);
     expect(result.outputs.review_mode).toBe("enforce");
     expect(result.outputs.claude_args).toContain("--max-turns 12");
     expect(result.outputs.claude_args).toContain("--max-budget-usd 2.5");
+    expect(deps.store.state?.config.rateLimitMaxWaitSeconds).toBe(45);
     expect(deps.store.state?.config.mode).toBe("enforce");
     expect(deps.store.state?.gate.reviewMode).toBe("enforce");
   });

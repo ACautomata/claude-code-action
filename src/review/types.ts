@@ -10,6 +10,7 @@ export const VERDICTS = [
   "skipped",
   "escalated",
   "error",
+  "rate_limited",
 ] as const;
 export type Verdict = (typeof VERDICTS)[number];
 
@@ -194,6 +195,7 @@ export interface ReviewConfig {
   subscriptionLabel: string;
   maxTurns: number;
   maxBudgetUsd?: number;
+  rateLimitMaxWaitSeconds: number;
   confidenceThreshold: number;
   triggerPhrase: string;
   allowedBots: string;

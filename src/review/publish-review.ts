@@ -8,6 +8,7 @@ import {
   formatEscalationOnlySummary,
   formatEscalationStickyComment,
   formatHeadUnavailableSummary,
+  formatRateLimitSummary,
   formatReviewSummary,
   formatSkipSummary,
   formatStaleHeadSummary,
@@ -23,6 +24,7 @@ import {
   suppressedTotal,
 } from "./ledger";
 import type { GitHubPort, StateStore } from "./ports";
+import { providerRateLimitToJson, type ProviderRateLimit } from "./rate-limit";
 import {
   preprocessLedgerForCommand,
   reduceReview,
@@ -48,6 +50,7 @@ export interface PublishOutputs {
   review_nit_count: string;
   review_suppressed_count: string;
   review_ledger: string;
+  review_rate_limit: string;
 }
 
 export interface PublishResult {
@@ -62,6 +65,7 @@ function buildOutputs(input: {
   importantCount?: number;
   nitCount?: number;
   suppressedCount?: number;
+  rateLimit?: ProviderRateLimit;
 }): PublishOutputs {
   return {
     review_verdict: input.verdict,
@@ -74,6 +78,9 @@ function buildOutputs(input: {
       input.suppressedCount ?? suppressedTotal(input.ledger),
     ),
     review_ledger: redactSecrets(JSON.stringify(input.ledger)),
+    review_rate_limit: input.rateLimit
+      ? providerRateLimitToJson(input.rateLimit)
+      : "",
   };
 }
 
@@ -81,6 +88,7 @@ function resultForDisposition(
   ledger: Ledger,
   disposition: Disposition,
   summary: string,
+  rateLimit?: ProviderRateLimit,
 ): PublishResult {
   return {
     outputs: buildOutputs({
@@ -89,6 +97,7 @@ function resultForDisposition(
       importantCount: disposition.importantCount,
       nitCount: disposition.nitCount,
       suppressedCount: disposition.suppressedCount,
+      ...(rateLimit ? { rateLimit } : {}),
     }),
     exitCode: disposition.exitCode,
     summary: redactSecrets(summary),
@@ -519,6 +528,21 @@ async function runPublish(deps: PublishDeps): Promise<PublishResult> {
 
   if (publishEnv.runConclusion !== "success") {
     const ledger = state.ledgerBefore;
+    if (publishEnv.providerRateLimit) {
+      // A provider 429 is a self-healing external window, not a review result:
+      // make zero GitHub writes, keep the ledger/round/counts unchanged, and
+      // do not consume the round cap or escalate.
+      const rateLimit = publishEnv.providerRateLimit;
+      const disposition = computeDispositionForLedger(ledger, mode, {
+        outcome: "rate-limited",
+      });
+      return resultForDisposition(
+        ledger,
+        disposition,
+        formatRateLimitSummary(rateLimit, ledger),
+        rateLimit,
+      );
+    }
     const disposition = computeDispositionForLedger(ledger, mode, {
       outcome: "error",
     });

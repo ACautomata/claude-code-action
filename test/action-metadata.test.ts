@@ -198,6 +198,7 @@ describe("action metadata", () => {
       ["review_subscription_label", "claude-review:auto"],
       ["review_max_turns", "30"],
       ["review_max_budget_usd", ""],
+      ["review_rate_limit_max_wait_seconds", "300"],
     ]) {
       const pattern = new RegExp(
         `^  ${name}:\\n    description: .+\\n    required: false\\n    default: "${defaultValue}"$`,
@@ -213,6 +214,7 @@ describe("action metadata", () => {
       "review_nit_count",
       "review_suppressed_count",
       "review_ledger",
+      "review_rate_limit",
     ]) {
       expect(metadata).toContain(
         `    value: \${{ steps.review-publish.outputs.${name} }}`,
@@ -270,6 +272,9 @@ describe("action metadata", () => {
     );
     expect(publishStep).toContain(
       "REVIEW_MODE: ${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}",
+    );
+    expect(publishStep).toContain(
+      "REVIEW_PROVIDER_RATE_LIMIT: ${{ steps.run.outputs.provider_rate_limit }}",
     );
   });
 });

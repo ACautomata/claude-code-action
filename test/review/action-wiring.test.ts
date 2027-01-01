@@ -110,7 +110,7 @@ function runResolveReviewMode(input: string | undefined): {
 }
 
 describe("review action wiring", () => {
-  test("declares all eight review inputs with defaults and no collisions", () => {
+  test("declares all nine review inputs with defaults and no collisions", () => {
     const expected: Record<string, string> = {
       review: "false",
       review_mode: "observe",
@@ -120,6 +120,7 @@ describe("review action wiring", () => {
       review_subscription_label: "claude-review:auto",
       review_max_turns: "30",
       review_max_budget_usd: "",
+      review_rate_limit_max_wait_seconds: "300",
     };
     for (const [name, defaultValue] of Object.entries(expected)) {
       const input = metadata.inputs[name];
@@ -133,7 +134,7 @@ describe("review action wiring", () => {
     expect(reviewInputs.sort()).toEqual(Object.keys(expected).sort());
   });
 
-  test("declares all six review outputs pointing at the publish step", () => {
+  test("declares all seven review outputs pointing at the publish step", () => {
     for (const name of [
       "review_verdict",
       "review_round",
@@ -141,6 +142,7 @@ describe("review action wiring", () => {
       "review_nit_count",
       "review_suppressed_count",
       "review_ledger",
+      "review_rate_limit",
     ]) {
       expect(metadata.outputs[name]?.value).toBe(
         `\${{ steps.review-publish.outputs.${name} }}`,
@@ -193,12 +195,16 @@ describe("review action wiring", () => {
       "REVIEW_SUBSCRIPTION_LABEL",
       "REVIEW_MAX_TURNS",
       "REVIEW_MAX_BUDGET_USD",
+      "REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS",
       "USER_CLAUDE_ARGS",
       "REVIEW_STATE_DIR",
       "BOT_NAME",
     ]) {
       expect(prepare.env[name]).toBeDefined();
     }
+    expect(prepare.env.REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS).toBe(
+      "${{ inputs.review_rate_limit_max_wait_seconds }}",
+    );
     expect(String(prepare.env.REVIEW_STATE_DIR)).toContain("runner.temp");
     for (const key of [
       "GITHUB_TOKEN",
@@ -272,6 +278,14 @@ describe("review action wiring", () => {
     expect(evalTernary(String(run.env.SSH_SIGNING_KEY), true, values)).toBe("");
   });
 
+  test("run step gets the rate-limit wait budget only in review mode", () => {
+    const run = stepByName("Run Claude Code Action");
+    const expr = String(run.env.REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS);
+    const values = { "inputs.review_rate_limit_max_wait_seconds": "120" };
+    expect(evalTernary(expr, true, values)).toBe("120");
+    expect(evalTernary(expr, false, values)).toBe("");
+  });
+
   test("publish step runs always() in review mode before token revocation and keeps secrets out", () => {
     const publish = stepByName("Publish Claude review");
     expect(publish.id).toBe("review-publish");
@@ -290,6 +304,9 @@ describe("review action wiring", () => {
     );
     expect(String(publish.env.REVIEW_MODE)).toBe(
       "${{ steps.review-prepare.outputs.review_mode || steps.review-mode.outputs.mode }}",
+    );
+    expect(String(publish.env.REVIEW_PROVIDER_RATE_LIMIT)).toBe(
+      "${{ steps.run.outputs.provider_rate_limit }}",
     );
     expect(publish.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe("0");
     expect(String(publish.run)).toContain("src/entrypoints/review-publish.ts");
